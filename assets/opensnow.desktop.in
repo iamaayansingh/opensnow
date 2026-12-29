@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OpenSnow
+GenericName=Physics Snowfall Desktop Theme
+Comment=Interactive 3D physics snowfall, window snow accumulation, snowman & dock bulldozer
+Exec=opensnow-app --start-snow
+Icon=opensnow
+Terminal=false
+Categories=Utility;DesktopSettings;Qt;KDE;
+StartupNotify=false

@@ -1,0 +1,15 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Email": "opensnow@local",
+                "Name": "OpenSnow"
+            }
+        ],
+        "Category": "Appearance",
+        "Description": "3D physics snowfall with window/dock accumulation, cursor wake, snowmen, and dock bulldozer",
+        "EnabledByDefault": false,
+        "Icon": "opensnow",
+        "Name": "OpenSnow"
+    }
+}

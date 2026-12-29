@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OpenSnow Manager
+GenericName=OpenSnow Physics & Wind Manager
+Comment=Control snow flow direction (Top-to-Bottom / Bottom-to-Top), wind speed, snowman sculpting & dock bulldozer
+Exec=opensnow-app --show
+Icon=opensnow
+Terminal=false
+Categories=Utility;DesktopSettings;Qt;KDE;
+StartupNotify=false

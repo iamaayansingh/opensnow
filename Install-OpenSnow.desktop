@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OpenSnow Installer
+Comment=GUI Installer & Uninstaller for OpenSnow KDE Wayland Theme
+Exec=python3 /home/windows/Desktop/opensnow/installer/opensnow-installer.py
+Icon=/home/windows/Desktop/opensnow/assets/opensnow.svg
+Terminal=false
+Categories=System;Settings;
+StartupNotify=true

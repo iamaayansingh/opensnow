@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/icons">
+        <file alias="opensnow.svg">../assets/opensnow.svg</file>
+        <file alias="opensnow-tray.svg">../assets/opensnow-tray.svg</file>
+    </qresource>
+</RCC>
