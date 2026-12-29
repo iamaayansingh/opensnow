@@ -26,6 +26,9 @@ struct SnowSettings {
     bool depth3D = true;           // behind / mid / front window layering
     bool collectDockSides = true;  // true = pile on screen floor beside dock, false = void
     bool sculptMode = false;       // true = click-drag scoops snowballs to build snowmen
+    bool reduceWindowSnow = false; // ~10-20% less snow on/falling from windows (especially focused)
+    bool ignoreFocusedWindow = false; // hide snow on active/focused window while bottom still piles
+    bool cancelBottomSnow = false; // when ignoring focused window, also stop bottom piling
 };
 
 enum class DepthBand : uint8_t {
@@ -56,6 +59,7 @@ struct WindowCollider {
     QRectF footprintGeom;
     std::vector<float> baseDrop; // downward curve per kBinWidth column (e.g. rounded dock corners)
     bool isDock = false;
+    bool isActive = false;
     int stackingOrder = 0; // higher = closer to viewer (top)
 };
 
@@ -70,6 +74,7 @@ struct SurfaceSnow {
     QRectF footprintGeom;
     bool isDock = false;
     bool isFloor = false;
+    bool isActive = false;
     int stackingOrder = 0;
     float vx = 0.0f;
     float vy = 0.0f;
@@ -88,6 +93,7 @@ struct Snowball {
     float y = 0.0f;
     float vx = 0.0f;
     float vy = 0.0f;
+    float peakY = 0.0f; // highest (smallest Y) reached since release/grab for shatter check
     float radius = 8.0f;
     float rotation = 0.0f;
     bool grabbed = false;
@@ -100,16 +106,90 @@ struct Snowball {
 struct Snowman {
     float x = 0.0f;
     float y = 0.0f; // bottom of base sphere
+    float vx = 0.0f;
+    float vy = 0.0f;
+    float peakY = 0.0f;
     float baseR = 20.0f;
     float midR = 14.0f;
     float headR = 10.0f;
     float wobbleAngle = 0.0f;
     float wobbleVel = 0.0f;
     float facing = 1.0f;
+    bool grabbed = false;
+    float grabOffsetX = 0.0f;
+    float grabOffsetY = 0.0f;
+    bool sinking = false;
+    float sinkDepth = 0.0f;
     KWin::EffectWindow *attachedWindow = nullptr;
     float localX = 0.0f;
     bool onFloor = false;
     int screenIndex = 0;
+};
+
+struct DroppedCap {
+    float x = 0.0f;
+    float y = 0.0f;
+    float vx = 0.0f;
+    float vy = 0.0f;
+    float angle = 0.0f;
+    float radius = 10.0f;
+    float facing = 1.0f;
+    float life = 45.0f;
+    bool grounded = false;
+    KWin::EffectWindow *attachedWindow = nullptr;
+    float localX = 0.0f;
+};
+
+struct ChristmasTree {
+    float x = 0.0f;
+    float y = 0.0f; // bottom of trunk/stump on screen floor
+    float height = 74.0f;
+    float width = 46.0f;
+    float growth = 0.0f; // 0..1 sprout animation
+    float life = 55.0f;
+    float swayAngle = 0.0f;
+    float swayVel = 0.0f;
+    bool cut = false;
+    bool fallenOnGround = false;
+    float fallDir = 1.0f;         // +1 falls right, -1 falls left
+    float cutAngle = 0.0f;        // radians tilt as felled tree topples onto ground
+    float cutAngVel = 0.0f;
+    float groundRestTimer = 5.0f; // stays on ground for 5s before disappearing
+    float fadeAlpha = 1.0f;       // fades 1 -> 0 after groundRestTimer expires
+    bool onLeftSide = true;
+    uint32_t seed = 1;
+};
+
+struct SantaSparkle {
+    float x = 0.0f;
+    float y = 0.0f;
+    float vx = 0.0f;
+    float vy = 0.0f;
+    float radius = 2.5f;
+    float life = 1.0f;
+    bool gold = true;
+};
+
+struct SantaFlyover {
+    bool active = false;
+    float x = 0.0f;
+    float y = 0.0f;
+    float baseY = 140.0f;
+    float vx = 0.0f;
+    float direction = 1.0f;
+    float phase = 0.0f;
+    float sparkleTimer = 0.0f;
+    std::vector<SantaSparkle> sparkles;
+};
+
+struct DeepSnowGrid {
+    static constexpr float kCellSize = 12.0f;
+    int cols = 0;
+    int rows = 0;
+    QRectF bounds;
+    std::vector<float> colHeight; // snow height (px from bounds.bottom() upward) per column
+    std::vector<uint8_t> carved;  // 0 = solid snow, 1 = carved/cleared by bulldozer
+    float maxHeight = 0.0f;
 };
 
 struct SmokePuff {
@@ -127,6 +207,7 @@ enum class DozerMode : uint8_t {
     OnFloor = 2,
     Climbing = 3,
     OnWindow = 4,
+    ClearingDeep = 5,
 };
 
 struct Bulldozer {
@@ -160,6 +241,7 @@ struct Bulldozer {
     float maxX = 1920.0f;
     float dockTopY = 780.0f;
     float floorY = 864.0f;
+    float targetY = 0.0f;
     float startX = 0.0f;
     bool sweptFirstPass = false;
     std::vector<SmokePuff> smoke;

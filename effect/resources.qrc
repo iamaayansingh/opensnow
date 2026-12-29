@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/sprites">
+        <file alias="christmas-tree.png">../assets/christmas-tree.png</file>
+        <file alias="santa-sleigh.png">../assets/santa-sleigh.png</file>
+    </qresource>
+</RCC>

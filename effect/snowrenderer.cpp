@@ -101,6 +101,34 @@ void SnowRenderer::ensureInitialized()
         m_sphereTex->setFilter(GL_LINEAR);
         m_sphereTex->setWrapMode(GL_CLAMP_TO_EDGE);
     }
+
+    QImage treeImg(QStringLiteral(":/sprites/christmas-tree.png"));
+    if (!treeImg.isNull()) {
+        treeImg = treeImg.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+        m_treeAspect = static_cast<float>(treeImg.width()) / static_cast<float>(std::max(1, treeImg.height()));
+        m_treeTex = KWin::GLTexture::upload(treeImg);
+        if (m_treeTex) {
+            m_treeTex->setFilter(GL_LINEAR);
+            m_treeTex->setWrapMode(GL_CLAMP_TO_EDGE);
+        }
+    }
+
+    QImage santaSheet(QStringLiteral(":/sprites/santa-sleigh.png"));
+    if (!santaSheet.isNull() && santaSheet.width() >= 8) {
+        const int frameW = santaSheet.width() / 8;
+        const int frameH = santaSheet.height();
+        m_santaAspect = static_cast<float>(frameW) / static_cast<float>(std::max(1, frameH));
+        for (int i = 0; i < 8; ++i) {
+            QImage frame = santaSheet.copy(i * frameW, 0, frameW, frameH)
+                                     .convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+            m_santaFrames[i] = KWin::GLTexture::upload(frame);
+            if (m_santaFrames[i]) {
+                m_santaFrames[i]->setFilter(GL_LINEAR);
+                m_santaFrames[i]->setWrapMode(GL_CLAMP_TO_EDGE);
+            }
+        }
+    }
+
     m_initialized = true;
 }
 
@@ -108,6 +136,10 @@ void SnowRenderer::cleanup()
 {
     m_flakeTex.reset();
     m_sphereTex.reset();
+    m_treeTex.reset();
+    for (auto &f : m_santaFrames) {
+        f.reset();
+    }
     m_initialized = false;
 }
 
@@ -214,9 +246,61 @@ void SnowRenderer::drawRotatedQuad(std::vector<QPointF> &outTris,
     outTris.push_back(p3);
 }
 
+void SnowRenderer::drawTexturedSprite(const KWin::RenderViewport &viewport,
+                                      KWin::GLTexture *tex,
+                                      float anchorX, float anchorY,
+                                      float w, float h,
+                                      float angleRad,
+                                      bool flipX,
+                                      bool anchorBottom,
+                                      const QVector4D &premultTint)
+{
+    if (!tex || w <= 0.5f || h <= 0.5f) {
+        return;
+    }
+
+    const float hw = w * 0.5f;
+    const float topY = anchorBottom ? -h : -h * 0.5f;
+    const float botY = anchorBottom ? 0.0f : h * 0.5f;
+    const float c = std::cos(angleRad);
+    const float s = std::sin(angleRad);
+
+    auto xf = [&](float lx, float ly) -> QVector2D {
+        return toDevice(viewport, QPointF(anchorX + lx * c - ly * s, anchorY + lx * s + ly * c));
+    };
+
+    const QVector2D tl = xf(-hw, topY);
+    const QVector2D tr = xf(hw, topY);
+    const QVector2D br = xf(hw, botY);
+    const QVector2D bl = xf(-hw, botY);
+
+    const float u0 = flipX ? 1.0f : 0.0f;
+    const float u1 = flipX ? 0.0f : 1.0f;
+
+    std::vector<KWin::GLVertex2D> verts = {
+        {tl, QVector2D(u0, 0.0f)}, {tr, QVector2D(u1, 0.0f)}, {br, QVector2D(u1, 1.0f)},
+        {tl, QVector2D(u0, 0.0f)}, {br, QVector2D(u1, 1.0f)}, {bl, QVector2D(u0, 1.0f)},
+    };
+
+    KWin::ShaderBinder binder(KWin::ShaderTrait::MapTexture | KWin::ShaderTrait::Modulate);
+    KWin::GLShader *shader = binder.shader();
+    shader->setUniform(KWin::GLShader::Mat4Uniform::ModelViewProjectionMatrix, viewport.projectionMatrix());
+    shader->setUniform(KWin::GLShader::Mat4Uniform::TextureMatrix, tex->matrix(KWin::NormalizedCoordinates));
+    shader->setUniform(KWin::GLShader::Vec4Uniform::ModulationConstant, premultTint);
+
+    tex->bind();
+    KWin::GLVertexBuffer *vbo = KWin::GLVertexBuffer::streamingBuffer();
+    vbo->reset();
+    vbo->setVertices(verts);
+    vbo->render(GL_TRIANGLES);
+    tex->unbind();
+}
+
 void SnowRenderer::renderFlakesBand(const KWin::RenderViewport &viewport,
                                     const std::vector<Snowflake> &flakes,
-                                    DepthBand band)
+                                    DepthBand band,
+                                    const SnowSettings &settings,
+                                    const std::vector<WindowCollider> &colliders)
 {
     ensureInitialized();
     if (!m_flakeTex || flakes.empty()) {
@@ -224,6 +308,9 @@ void SnowRenderer::renderFlakesBand(const KWin::RenderViewport &viewport,
     }
 
     const QRectF clip = viewport.renderRect().adjusted(-32.0, -32.0, 32.0, 32.0);
+    const bool checkFocusFilter = (band != DepthBand::Background)
+                               && (settings.ignoreFocusedWindow || settings.reduceWindowSnow)
+                               && !colliders.empty();
 
     // 4 alpha buckets for crisp depth variation with minimal GL draw calls
     std::vector<KWin::GLVertex2D> buckets[4];
@@ -235,8 +322,37 @@ void SnowRenderer::renderFlakesBand(const KWin::RenderViewport &viewport,
         if (!f.active || f.band != band) {
             continue;
         }
-        if (!clip.contains(QPointF(f.x, f.y))) {
+        const QPointF fp(f.x, f.y);
+        if (!clip.contains(fp)) {
             continue;
+        }
+        if (checkFocusFilter) {
+            bool inActiveWin = false;
+            bool inAnyWin = false;
+            bool inBottomDock = false;
+            for (const auto &c : colliders) {
+                if (c.isDock) {
+                    if (c.geom.adjusted(-4.0, -18.0, 4.0, 18.0).contains(fp)) {
+                        inBottomDock = true;
+                    }
+                    continue;
+                }
+                if (c.geom.adjusted(0.0, -6.0, 0.0, 0.0).contains(fp)) {
+                    inAnyWin = true;
+                    if (c.isActive) {
+                        inActiveWin = true;
+                    }
+                }
+            }
+            if (settings.ignoreFocusedWindow && inActiveWin && !inBottomDock) {
+                continue;
+            }
+            if (settings.reduceWindowSnow && inAnyWin && !inBottomDock) {
+                const uint32_t h = static_cast<uint32_t>(std::abs(f.phase * 997.0f + f.z * 313.0f)) % 100u;
+                if (h < (inActiveWin ? 20u : 12u)) {
+                    continue;
+                }
+            }
         }
         int bucket = std::clamp(static_cast<int>(f.alpha * 3.99f), 0, 3);
         appendQuad(buckets[bucket], viewport,
@@ -420,9 +536,14 @@ void SnowRenderer::renderSnowmen(const KWin::RenderViewport &viewport,
         }
 
         const float ang = sm.wobbleAngle;
+        const float sinkY = sm.sinking ? sm.sinkDepth : 0.0f;
+        const float floorLine = sm.y + oy;
         auto bodyPos = [&](float heightAboveBase) -> QPointF {
             return QPointF(sm.x + ox + std::sin(ang) * heightAboveBase,
-                           sm.y + oy - std::cos(ang) * heightAboveBase);
+                           sm.y + sinkY + oy - std::cos(ang) * heightAboveBase);
+        };
+        auto visiblePart = [&](const QPointF &center, float r) -> bool {
+            return !sm.sinking || (center.y() - r < floorLine + 4.0f);
         };
 
         const QPointF baseC = bodyPos(sm.baseR * 0.92f);
@@ -430,94 +551,568 @@ void SnowRenderer::renderSnowmen(const KWin::RenderViewport &viewport,
         const QPointF headC = bodyPos(sm.baseR * 1.72f + sm.midR * 1.48f + sm.headR * 0.78f);
 
         // 3 snow spheres
-        drawDisc(viewport, static_cast<float>(baseC.x()), static_cast<float>(baseC.y()), sm.baseR,
-                 QVector4D(1.0f, 1.0f, 1.0f, 1.0f), true);
-        drawDisc(viewport, static_cast<float>(midC.x()), static_cast<float>(midC.y()), sm.midR,
-                 QVector4D(1.0f, 1.0f, 1.0f, 1.0f), true);
-
-        // Stick twig arms extending from middle sphere
-        const QVector4D wood(0.42f, 0.25f, 0.14f, 0.98f);
-        std::vector<QPointF> arms;
-        for (float side : {-1.0f, 1.0f}) {
-            const float armCx = static_cast<float>(midC.x()) + side * (sm.midR * 1.28f);
-            const float armCy = static_cast<float>(midC.y()) - sm.midR * 0.22f;
-            drawRotatedQuad(arms, armCx, armCy, sm.midR * 1.05f, 2.0f, ang - side * 0.42f);
-            drawRotatedQuad(arms, armCx + side * sm.midR * 0.42f, armCy - sm.midR * 0.34f,
-                            sm.midR * 0.38f, 1.5f, ang - side * 0.95f);
+        if (visiblePart(baseC, sm.baseR)) {
+            drawDisc(viewport, static_cast<float>(baseC.x()), static_cast<float>(baseC.y()), sm.baseR,
+                     QVector4D(1.0f, 1.0f, 1.0f, 1.0f), true);
         }
-        drawColoredTriangles(viewport, arms, wood);
+        if (visiblePart(midC, sm.midR)) {
+            drawDisc(viewport, static_cast<float>(midC.x()), static_cast<float>(midC.y()), sm.midR,
+                     QVector4D(1.0f, 1.0f, 1.0f, 1.0f), true);
 
-        // Cozy teal/mint striped winter scarf around neck
-        const float neckY = static_cast<float>(midC.y() - sm.midR * 0.78f);
-        const float neckX = static_cast<float>(midC.x());
-        std::vector<QPointF> scarf;
-        drawRotatedQuad(scarf, neckX, neckY, sm.headR * 1.78f, sm.headR * 0.46f, ang);
-        drawRotatedQuad(scarf, neckX - sm.facing * sm.headR * 0.48f, neckY + sm.headR * 0.62f,
-                        sm.headR * 0.46f, sm.headR * 1.12f, ang + 0.22f * sm.facing);
-        drawColoredTriangles(viewport, scarf, QVector4D(0.14f, 0.62f, 0.65f, 0.98f));
+            // Stick twig arms extending from middle sphere
+            const QVector4D wood(0.42f, 0.25f, 0.14f, 0.98f);
+            std::vector<QPointF> arms;
+            for (float side : {-1.0f, 1.0f}) {
+                const float armCx = static_cast<float>(midC.x()) + side * (sm.midR * 1.28f);
+                const float armCy = static_cast<float>(midC.y()) - sm.midR * 0.22f;
+                drawRotatedQuad(arms, armCx, armCy, sm.midR * 1.05f, 2.0f, ang - side * 0.42f);
+                drawRotatedQuad(arms, armCx + side * sm.midR * 0.42f, armCy - sm.midR * 0.34f,
+                                sm.midR * 0.38f, 1.5f, ang - side * 0.95f);
+            }
+            drawColoredTriangles(viewport, arms, wood);
 
-        std::vector<QPointF> scarfStripe;
-        drawRotatedQuad(scarfStripe, neckX, neckY, sm.headR * 1.78f, sm.headR * 0.16f, ang);
-        drawRotatedQuad(scarfStripe, neckX - sm.facing * sm.headR * 0.48f, neckY + sm.headR * 0.75f,
-                        sm.headR * 0.48f, sm.headR * 0.16f, ang + 0.22f * sm.facing);
-        drawColoredTriangles(viewport, scarfStripe, QVector4D(0.95f, 0.98f, 1.0f, 0.98f));
+            // Cozy teal/mint striped winter scarf around neck
+            const float neckY = static_cast<float>(midC.y() - sm.midR * 0.78f);
+            const float neckX = static_cast<float>(midC.x());
+            std::vector<QPointF> scarf;
+            drawRotatedQuad(scarf, neckX, neckY, sm.headR * 1.78f, sm.headR * 0.46f, ang);
+            drawRotatedQuad(scarf, neckX - sm.facing * sm.headR * 0.48f, neckY + sm.headR * 0.62f,
+                            sm.headR * 0.46f, sm.headR * 1.12f, ang + 0.22f * sm.facing);
+            drawColoredTriangles(viewport, scarf, QVector4D(0.14f, 0.62f, 0.65f, 0.98f));
 
-        // Head
-        drawDisc(viewport, static_cast<float>(headC.x()), static_cast<float>(headC.y()), sm.headR,
-                 QVector4D(1.0f, 1.0f, 1.0f, 1.0f), true);
+            std::vector<QPointF> scarfStripe;
+            drawRotatedQuad(scarfStripe, neckX, neckY, sm.headR * 1.78f, sm.headR * 0.16f, ang);
+            drawRotatedQuad(scarfStripe, neckX - sm.facing * sm.headR * 0.48f, neckY + sm.headR * 0.75f,
+                            sm.headR * 0.48f, sm.headR * 0.16f, ang + 0.22f * sm.facing);
+            drawColoredTriangles(viewport, scarfStripe, QVector4D(0.95f, 0.98f, 1.0f, 0.98f));
 
-        // Coal buttons on torso
-        const QVector4D coal(0.10f, 0.12f, 0.15f, 0.98f);
-        drawDisc(viewport, static_cast<float>(midC.x() + sm.facing * sm.midR * 0.18f),
-                 static_cast<float>(midC.y() - sm.midR * 0.16f), 1.8f, coal);
-        drawDisc(viewport, static_cast<float>(midC.x() + sm.facing * sm.midR * 0.20f),
-                 static_cast<float>(midC.y() + sm.midR * 0.26f), 1.8f, coal);
+            // Coal buttons on torso
+            const QVector4D coal(0.10f, 0.12f, 0.15f, 0.98f);
+            drawDisc(viewport, static_cast<float>(midC.x() + sm.facing * sm.midR * 0.18f),
+                     static_cast<float>(midC.y() - sm.midR * 0.16f), 1.8f, coal);
+            drawDisc(viewport, static_cast<float>(midC.x() + sm.facing * sm.midR * 0.20f),
+                     static_cast<float>(midC.y() + sm.midR * 0.26f), 1.8f, coal);
+        }
 
-        // Eyes
-        const float eyeY = static_cast<float>(headC.y() - sm.headR * 0.20f);
-        drawDisc(viewport, static_cast<float>(headC.x() + sm.facing * sm.headR * 0.10f), eyeY, 1.5f, coal);
-        drawDisc(viewport, static_cast<float>(headC.x() + sm.facing * sm.headR * 0.46f), eyeY, 1.5f, coal);
+        // Head & cap
+        if (visiblePart(headC, sm.headR * 1.6f)) {
+            const QVector4D coal(0.10f, 0.12f, 0.15f, 0.98f);
+            drawDisc(viewport, static_cast<float>(headC.x()), static_cast<float>(headC.y()), sm.headR,
+                     QVector4D(1.0f, 1.0f, 1.0f, 1.0f), true);
 
-        // Carrot nose
-        const float noseX = static_cast<float>(headC.x() + sm.facing * sm.headR * 0.30f);
-        const float noseY = static_cast<float>(headC.y() + sm.headR * 0.04f);
-        std::vector<QPointF> carrot = {
-            {noseX, noseY - 2.0f},
-            {noseX, noseY + 2.0f},
-            {noseX + sm.facing * (sm.headR * 0.88f), noseY + 0.6f},
+            // Eyes
+            const float eyeY = static_cast<float>(headC.y() - sm.headR * 0.20f);
+            drawDisc(viewport, static_cast<float>(headC.x() + sm.facing * sm.headR * 0.10f), eyeY, 1.5f, coal);
+            drawDisc(viewport, static_cast<float>(headC.x() + sm.facing * sm.headR * 0.46f), eyeY, 1.5f, coal);
+
+            // Carrot nose
+            const float noseX = static_cast<float>(headC.x() + sm.facing * sm.headR * 0.30f);
+            const float noseY = static_cast<float>(headC.y() + sm.headR * 0.04f);
+            std::vector<QPointF> carrot = {
+                {noseX, noseY - 2.0f},
+                {noseX, noseY + 2.0f},
+                {noseX + sm.facing * (sm.headR * 0.88f), noseY + 0.6f},
+            };
+            drawColoredTriangles(viewport, carrot, QVector4D(0.96f, 0.44f, 0.08f, 0.98f));
+
+            // Coal smile dots
+            const float mouthY = static_cast<float>(headC.y() + sm.headR * 0.42f);
+            drawDisc(viewport, static_cast<float>(headC.x() + sm.facing * sm.headR * 0.04f), mouthY - 0.6f, 1.0f, coal);
+            drawDisc(viewport, static_cast<float>(headC.x() + sm.facing * sm.headR * 0.25f), mouthY, 1.0f, coal);
+            drawDisc(viewport, static_cast<float>(headC.x() + sm.facing * sm.headR * 0.46f), mouthY - 0.7f, 1.0f, coal);
+
+            // Red Santa / Winter cap with white fluffy trim & pom-pom
+            const float hatBaseY = static_cast<float>(headC.y() - sm.headR * 0.78f);
+            const float hx = static_cast<float>(headC.x());
+            const float sAng = std::sin(ang);
+            const float cAng = std::cos(ang);
+            auto hatPt = [&](float lx, float ly) -> QPointF {
+                return QPointF(hx + lx * cAng - ly * sAng, hatBaseY + lx * sAng + ly * cAng);
+            };
+            const float tipX = -sm.facing * sm.headR * 0.65f;
+            const float tipY = -sm.headR * 1.18f;
+            std::vector<QPointF> capBody = {
+                hatPt(-sm.headR * 0.92f, 0.0f),
+                hatPt(sm.headR * 0.92f, 0.0f),
+                hatPt(tipX, tipY),
+            };
+            drawColoredTriangles(viewport, capBody, QVector4D(0.84f, 0.14f, 0.18f, 0.99f));
+
+            std::vector<QPointF> capTrim;
+            drawRotatedQuad(capTrim, hx, hatBaseY, sm.headR * 1.92f, 3.8f, ang);
+            drawColoredTriangles(viewport, capTrim, QVector4D(0.97f, 0.98f, 1.0f, 0.99f));
+
+            const QPointF pom = hatPt(tipX, tipY);
+            drawDisc(viewport, static_cast<float>(pom.x()), static_cast<float>(pom.y()),
+                     std::max(2.6f, sm.headR * 0.28f), QVector4D(0.98f, 0.99f, 1.0f, 1.0f), true);
+        }
+
+        // Soft snow drift collar when sinking into bottom screen
+        if (sm.sinking && sinkY > 2.0f) {
+            drawDisc(viewport, sm.x + ox - sm.baseR * 0.45f, floorLine - 2.0f, sm.baseR * 0.58f,
+                     QVector4D(0.93f, 0.96f, 1.0f, 0.96f), true);
+            drawDisc(viewport, sm.x + ox + sm.baseR * 0.45f, floorLine - 2.0f, sm.baseR * 0.55f,
+                     QVector4D(0.95f, 0.98f, 1.0f, 0.96f), true);
+        }
+    }
+}
+
+void SnowRenderer::renderDroppedCaps(const KWin::RenderViewport &viewport,
+                                     const std::vector<DroppedCap> &caps,
+                                     KWin::EffectWindow *attachedFilter,
+                                     bool floorOnly,
+                                     const QPointF &offset)
+{
+    if (caps.empty()) {
+        return;
+    }
+    ensureInitialized();
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+    const float ox = static_cast<float>(offset.x());
+    const float oy = static_cast<float>(offset.y());
+
+    for (const auto &cap : caps) {
+        if (floorOnly) {
+            if (cap.attachedWindow != nullptr) {
+                continue;
+            }
+        } else if (cap.attachedWindow != attachedFilter) {
+            continue;
+        }
+
+        const float alpha = std::clamp(cap.life * 0.25f, 0.0f, 1.0f);
+        const float hx = cap.x + ox;
+        const float hy = cap.y + oy;
+        const float sAng = std::sin(cap.angle);
+        const float cAng = std::cos(cap.angle);
+        auto pt = [&](float lx, float ly) -> QPointF {
+            return QPointF(hx + lx * cAng - ly * sAng, hy + lx * sAng + ly * cAng);
         };
-        drawColoredTriangles(viewport, carrot, QVector4D(0.96f, 0.44f, 0.08f, 0.98f));
-
-        // Coal smile dots
-        const float mouthY = static_cast<float>(headC.y() + sm.headR * 0.42f);
-        drawDisc(viewport, static_cast<float>(headC.x() + sm.facing * sm.headR * 0.04f), mouthY - 0.6f, 1.0f, coal);
-        drawDisc(viewport, static_cast<float>(headC.x() + sm.facing * sm.headR * 0.25f), mouthY, 1.0f, coal);
-        drawDisc(viewport, static_cast<float>(headC.x() + sm.facing * sm.headR * 0.46f), mouthY - 0.7f, 1.0f, coal);
-
-        // Red Santa / Winter cap with white fluffy trim & pom-pom
-        const float hatBaseY = static_cast<float>(headC.y() - sm.headR * 0.78f);
-        const float hx = static_cast<float>(headC.x());
-        const float sAng = std::sin(ang);
-        const float cAng = std::cos(ang);
-        auto hatPt = [&](float lx, float ly) -> QPointF {
-            return QPointF(hx + lx * cAng - ly * sAng, hatBaseY + lx * sAng + ly * cAng);
-        };
-        const float tipX = -sm.facing * sm.headR * 0.65f;
-        const float tipY = -sm.headR * 1.18f;
+        const float tipX = -cap.facing * cap.radius * 0.65f;
+        const float tipY = -cap.radius * 1.18f;
         std::vector<QPointF> capBody = {
-            hatPt(-sm.headR * 0.92f, 0.0f),
-            hatPt(sm.headR * 0.92f, 0.0f),
-            hatPt(tipX, tipY),
+            pt(-cap.radius * 0.95f, 0.0f),
+            pt(cap.radius * 0.95f, 0.0f),
+            pt(tipX, tipY),
         };
-        drawColoredTriangles(viewport, capBody, QVector4D(0.84f, 0.14f, 0.18f, 0.99f));
+        drawColoredTriangles(viewport, capBody, QVector4D(0.84f * alpha, 0.14f * alpha, 0.18f * alpha, alpha));
 
-        std::vector<QPointF> capTrim;
-        drawRotatedQuad(capTrim, hx, hatBaseY, sm.headR * 1.92f, 3.8f, ang);
-        drawColoredTriangles(viewport, capTrim, QVector4D(0.97f, 0.98f, 1.0f, 0.99f));
+        std::vector<QPointF> trim;
+        drawRotatedQuad(trim, hx, hy, cap.radius * 1.95f, 3.8f, cap.angle);
+        drawColoredTriangles(viewport, trim, QVector4D(0.97f * alpha, 0.98f * alpha, 1.0f * alpha, alpha));
 
-        const QPointF pom = hatPt(tipX, tipY);
+        const QPointF pom = pt(tipX, tipY);
         drawDisc(viewport, static_cast<float>(pom.x()), static_cast<float>(pom.y()),
-                 std::max(2.6f, sm.headR * 0.28f), QVector4D(0.98f, 0.99f, 1.0f, 1.0f), true);
+                 std::max(2.6f, cap.radius * 0.28f),
+                 QVector4D(0.98f * alpha, 0.99f * alpha, 1.0f * alpha, alpha), true);
+    }
+}
+
+void SnowRenderer::renderDeepSnow(const KWin::RenderViewport &viewport,
+                                  const DeepSnowGrid &deepSnow,
+                                  float time)
+{
+    if (deepSnow.cols <= 0 || deepSnow.rows <= 0 || deepSnow.maxHeight <= 1.0f) {
+        return;
+    }
+
+    const QRectF vr = viewport.renderRect();
+    if (!deepSnow.bounds.intersects(vr)) {
+        return;
+    }
+
+    const float cell = DeepSnowGrid::kCellSize;
+    const float bLeft = static_cast<float>(deepSnow.bounds.left());
+    const float bBottom = static_cast<float>(deepSnow.bounds.bottom());
+    const float bRight = static_cast<float>(deepSnow.bounds.right());
+
+    std::vector<QPointF> bodyTris;
+    std::vector<QPointF> ridgeTris;
+    bodyTris.reserve(static_cast<size_t>(deepSnow.cols) * 24);
+    ridgeTris.reserve(static_cast<size_t>(deepSnow.cols) * 12);
+
+    for (int c = 0; c < deepSnow.cols; ++c) {
+        const float colH = deepSnow.colHeight[c];
+        if (colH <= 1.0f) {
+            continue;
+        }
+        const float x0 = bLeft + c * cell;
+        const float x1 = std::min(bRight, x0 + cell);
+        const int maxR = std::min(deepSnow.rows - 1, static_cast<int>(std::floor(colH / cell)));
+
+        for (int r = 0; r <= maxR; ++r) {
+            if (deepSnow.carved[r * deepSnow.cols + c] != 0) {
+                continue;
+            }
+            const float yBot = bBottom - r * cell;
+            const float yTop = std::max(bBottom - colH, bBottom - (r + 1) * cell);
+            if (yBot - yTop < 0.5f) {
+                continue;
+            }
+
+            bodyTris.emplace_back(x0, yTop);
+            bodyTris.emplace_back(x1, yTop);
+            bodyTris.emplace_back(x1, yBot);
+            bodyTris.emplace_back(x0, yTop);
+            bodyTris.emplace_back(x1, yBot);
+            bodyTris.emplace_back(x0, yBot);
+
+            // Topmost uncarved edge gets a soft highlighted ridge
+            const bool topEmpty = (r == maxR) || (r + 1 < deepSnow.rows && deepSnow.carved[(r + 1) * deepSnow.cols + c] != 0);
+            if (topEmpty) {
+                ridgeTris.emplace_back(x0, yTop);
+                ridgeTris.emplace_back(x1, yTop);
+                ridgeTris.emplace_back(x1, yTop + 3.0f);
+                ridgeTris.emplace_back(x0, yTop);
+                ridgeTris.emplace_back(x1, yTop + 3.0f);
+                ridgeTris.emplace_back(x0, yTop + 3.0f);
+            }
+        }
+    }
+
+    if (bodyTris.empty()) {
+        return;
+    }
+
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    drawColoredTriangles(viewport, bodyTris, QVector4D(0.90f, 0.92f, 0.95f, 0.96f));
+
+    // Soft wavy drift strata lines across uncarved snow
+    std::vector<QPointF> strataTris;
+    strataTris.reserve(static_cast<size_t>(deepSnow.cols) * 18);
+    const float maxScreenH = static_cast<float>(deepSnow.bounds.height());
+    for (int layer = 1; layer <= 3; ++layer) {
+        const float frac = layer * 0.25f;
+        for (int c = 0; c + 1 < deepSnow.cols; ++c) {
+            const float wave0 = std::sin(c * 0.14f + layer * 1.9f + time * 0.05f) * 11.0f;
+            const float wave1 = std::sin((c + 1) * 0.14f + layer * 1.9f + time * 0.05f) * 11.0f;
+            const float h0 = maxScreenH * frac + wave0;
+            const float h1 = maxScreenH * frac + wave1;
+            if (h0 >= deepSnow.colHeight[c] - 4.0f || h1 >= deepSnow.colHeight[c + 1] - 4.0f) {
+                continue;
+            }
+            int r0 = std::clamp(static_cast<int>(h0 / cell), 0, deepSnow.rows - 1);
+            int r1 = std::clamp(static_cast<int>(h1 / cell), 0, deepSnow.rows - 1);
+            if (deepSnow.carved[r0 * deepSnow.cols + c] != 0 || deepSnow.carved[r1 * deepSnow.cols + (c + 1)] != 0) {
+                continue;
+            }
+            float x0 = bLeft + c * cell;
+            float x1 = std::min(bRight, x0 + cell);
+            float y0 = bBottom - h0;
+            float y1 = bBottom - h1;
+            strataTris.emplace_back(x0, y0);
+            strataTris.emplace_back(x1, y1);
+            strataTris.emplace_back(x1, y1 + 2.5f);
+            strataTris.emplace_back(x0, y0);
+            strataTris.emplace_back(x1, y1 + 2.5f);
+            strataTris.emplace_back(x0, y0 + 2.5f);
+        }
+    }
+    if (!strataTris.empty()) {
+        drawColoredTriangles(viewport, strataTris, QVector4D(0.76f, 0.81f, 0.88f, 0.48f));
+    }
+    if (!ridgeTris.empty()) {
+        drawColoredTriangles(viewport, ridgeTris, QVector4D(0.98f, 0.99f, 1.0f, 0.98f));
+    }
+}
+
+void SnowRenderer::renderChristmasTrees(const KWin::RenderViewport &viewport,
+                                        const std::vector<ChristmasTree> &trees,
+                                        float time)
+{
+    if (trees.empty()) {
+        return;
+    }
+    ensureInitialized();
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+    for (const auto &t : trees) {
+        const float a = std::clamp(t.fadeAlpha, 0.0f, 1.0f);
+        if (t.growth <= 0.01f || a <= 0.01f) {
+            continue;
+        }
+        const float g = std::clamp(t.growth, 0.0f, 1.0f);
+        const float inv = 1.0f - g;
+        const float easeOut = 1.0f - inv * inv * inv;
+        const float springH = t.cut ? g : std::max(0.05f, 1.0f + 2.1f * inv * inv * inv + 1.1f * inv * inv);
+        const float openW = t.cut ? g : (0.38f + 0.62f * easeOut);
+
+        const float H = t.height * springH;
+        const float W = (m_treeTex ? (t.height * m_treeAspect) : t.width) * openW;
+        const float totalAngle = t.cutAngle + t.swayAngle;
+        const float bx = t.cut ? (t.x + std::sin(t.cutAngle) * 5.0f) : t.x;
+        const float by = t.cut ? (t.y - 6.0f) : t.y;
+        const float sAng = std::sin(totalAngle);
+        const float cAng = std::cos(totalAngle);
+
+        auto pt = [&](float lx, float ly) -> QPointF {
+            // ly <= 0 goes upward from tree base
+            return QPointF(bx + lx * cAng - ly * sAng, by + lx * sAng + ly * cAng);
+        };
+
+        if (t.cut) {
+            // Leave a small wooden stump at the original base while felled tree lies on the ground
+            const float stW = std::max(7.0f, W * 0.13f);
+            const float stH = 7.5f;
+            drawRect(viewport, t.x - stW * 0.5f, t.y - stH, stW, stH,
+                     QVector4D(0.38f * a, 0.22f * a, 0.11f * a, a));
+            drawRect(viewport, t.x - stW * 0.45f, t.y - stH - 1.5f, stW * 0.9f, 2.2f,
+                     QVector4D(0.86f * a, 0.72f * a, 0.50f * a, a));
+        }
+
+        if (m_treeTex) {
+            // High-quality frosted snowy Christmas tree sprite (alpha-premultiplied tint for fade)
+            const QVector4D tint(a, a, a, a);
+            drawTexturedSprite(viewport, m_treeTex.get(), bx, by, W, H, totalAngle, (t.seed % 2 == 1), true, tint);
+
+            // Twinkling warm starlight & fairy-light aura once branches unfurl
+            if (g > 0.45f) {
+                static const QPointF lightLocal[6] = {
+                    {0.0f, -0.94f}, {-0.08f, -0.66f}, {0.14f, -0.52f},
+                    {-0.22f, -0.35f}, {0.06f, -0.38f}, {0.26f, -0.25f},
+                };
+                static const QVector4D lightCols[3] = {
+                    {1.0f, 0.86f, 0.34f, 1.0f},
+                    {0.48f, 0.86f, 1.0f, 1.0f},
+                    {1.0f, 0.42f, 0.48f, 1.0f},
+                };
+                const float lVis = std::min(1.0f, (g - 0.45f) * 2.2f) * a;
+                for (int li = 0; li < 6; ++li) {
+                    const float pulse = 0.55f + 0.45f * std::sin(time * 4.2f + static_cast<float>(t.seed + li * 17));
+                    const QPointF lp = pt(static_cast<float>(lightLocal[li].x()) * W,
+                                          static_cast<float>(lightLocal[li].y()) * H);
+                    const auto &c = lightCols[(li + t.seed) % 3];
+                    const float glowA = 0.28f * pulse * lVis;
+                    drawDisc(viewport, static_cast<float>(lp.x()), static_cast<float>(lp.y()),
+                             4.8f * pulse, QVector4D(c.x() * glowA, c.y() * glowA, c.z() * glowA, glowA));
+                    const float coreA = 0.88f * pulse * lVis;
+                    drawDisc(viewport, static_cast<float>(lp.x()), static_cast<float>(lp.y()),
+                             1.7f, QVector4D(c.x() * coreA, c.y() * coreA, c.z() * coreA, coreA));
+                }
+            }
+            continue;
+        }
+
+        // Fallback procedural tree if sprite failed to load
+
+        // Trunk
+        const float trunkH = H * 0.18f;
+        const float trunkW = W * 0.16f;
+        std::vector<QPointF> trunk = {
+            pt(-trunkW * 0.5f, 0.0f), pt(trunkW * 0.5f, 0.0f), pt(trunkW * 0.5f, -trunkH),
+            pt(-trunkW * 0.5f, 0.0f), pt(trunkW * 0.5f, -trunkH), pt(-trunkW * 0.5f, -trunkH),
+        };
+        drawColoredTriangles(viewport, trunk, QVector4D(0.36f, 0.21f, 0.11f, 0.99f));
+
+        // 3 layered evergreen tiers with snow caps
+        struct Tier {
+            float yBot;
+            float yTop;
+            float halfW;
+        };
+        const Tier tiers[3] = {
+            {-trunkH * 0.85f, -H * 0.52f, W * 0.52f},
+            {-H * 0.36f, -H * 0.78f, W * 0.40f},
+            {-H * 0.64f, -H * 1.00f, W * 0.27f},
+        };
+
+        std::vector<QPointF> pineDark;
+        std::vector<QPointF> pineLight;
+        std::vector<QPointF> snowCaps;
+        for (int i = 0; i < 3; ++i) {
+            const auto &tr = tiers[i];
+            pineDark.push_back(pt(-tr.halfW, tr.yBot));
+            pineDark.push_back(pt(tr.halfW, tr.yBot));
+            pineDark.push_back(pt(0.0f, tr.yTop));
+
+            pineLight.push_back(pt(-tr.halfW * 0.7f, tr.yBot));
+            pineLight.push_back(pt(0.0f, tr.yBot));
+            pineLight.push_back(pt(0.0f, tr.yTop));
+
+            // Soft snow frosting along the top edges of each bough
+            const float capDrop = (tr.yBot - tr.yTop) * 0.34f;
+            snowCaps.push_back(pt(-tr.halfW * 0.42f, tr.yTop + capDrop));
+            snowCaps.push_back(pt(tr.halfW * 0.42f, tr.yTop + capDrop));
+            snowCaps.push_back(pt(0.0f, tr.yTop));
+        }
+        drawColoredTriangles(viewport, pineDark, QVector4D(0.09f, 0.36f, 0.20f, 0.99f));
+        drawColoredTriangles(viewport, pineLight, QVector4D(0.14f, 0.46f, 0.26f, 0.99f));
+        drawColoredTriangles(viewport, snowCaps, QVector4D(0.95f, 0.98f, 1.0f, 0.96f));
+
+        // Glowing colorful ornaments
+        static const QVector4D ornamentColors[4] = {
+            {0.94f, 0.18f, 0.22f, 0.98f},
+            {0.98f, 0.80f, 0.16f, 0.98f},
+            {0.25f, 0.68f, 0.98f, 0.98f},
+            {0.92f, 0.30f, 0.72f, 0.98f},
+        };
+        const QPointF ornLocal[5] = {
+            {-W * 0.22f, -H * 0.28f},
+            {W * 0.20f, -H * 0.32f},
+            {-W * 0.14f, -H * 0.54f},
+            {W * 0.15f, -H * 0.58f},
+            {0.0f, -H * 0.76f},
+        };
+        for (int i = 0; i < 5; ++i) {
+            const QPointF op = pt(static_cast<float>(ornLocal[i].x()), static_cast<float>(ornLocal[i].y()));
+            const auto &col = ornamentColors[(i + t.seed) % 4];
+            drawDisc(viewport, static_cast<float>(op.x()), static_cast<float>(op.y()),
+                     std::max(1.8f, 2.8f * g), col);
+        }
+
+        // Golden star on top (subtle twinkle)
+        const QPointF starC = pt(0.0f, -H - 2.0f * g);
+        const float twinkle = 0.82f + 0.18f * std::sin(time * 5.0f + static_cast<float>(t.seed));
+        const float sr = std::max(2.5f, 4.5f * g * twinkle);
+        drawDisc(viewport, static_cast<float>(starC.x()), static_cast<float>(starC.y()),
+                 sr * 1.45f, QVector4D(1.0f * 0.35f, 0.85f * 0.35f, 0.20f * 0.35f, 0.35f));
+        drawDisc(viewport, static_cast<float>(starC.x()), static_cast<float>(starC.y()),
+                 sr, QVector4D(1.0f, 0.88f, 0.24f, 0.99f));
+    }
+}
+
+void SnowRenderer::renderSanta(const KWin::RenderViewport &viewport,
+                               const SantaFlyover &santa)
+{
+    ensureInitialized();
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
+    // Sparkle stardust trail
+    for (const auto &sp : santa.sparkles) {
+        float a = std::clamp(sp.life, 0.0f, 1.0f);
+        QVector4D col = sp.gold
+            ? QVector4D(1.0f * a, 0.86f * a, 0.32f * a, a)
+            : QVector4D(0.95f * a, 0.98f * a, 1.0f * a, a);
+        drawDisc(viewport, sp.x, sp.y, sp.radius, col);
+    }
+
+    if (!santa.active) {
+        return;
+    }
+
+    const float dir = santa.direction;
+    const float cx = santa.x;
+    const float cy = santa.y;
+    const float bob = std::sin(santa.phase * 2.2f) * 3.0f;
+
+    const int animFrame = static_cast<int>(santa.phase * 13.0f) % 8;
+    if (m_santaFrames[animFrame]) {
+        const float sprH = 66.0f;
+        const float sprW = sprH * m_santaAspect; // ~222 px wide with full 6-reindeer sleigh team
+        const float glidePitch = dir * std::cos(santa.phase * 1.6f) * 0.055f;
+
+        // Subtle warm Rudolph nose & magic sleigh glow
+        const float noseX = cx + dir * (sprW * 0.485f);
+        const float noseY = cy + bob - sprH * 0.14f;
+        drawDisc(viewport, noseX, noseY, 5.2f, QVector4D(1.0f * 0.28f, 0.20f * 0.28f, 0.16f * 0.28f, 0.28f));
+
+        drawTexturedSprite(viewport, m_santaFrames[animFrame].get(),
+                           cx, cy + bob, sprW, sprH,
+                           glidePitch, (dir < 0.0f), false);
+        return;
+    }
+
+    auto pt = [&](float lx, float ly) -> QPointF {
+        return QPointF(cx + lx * dir, cy + ly + bob);
+    };
+
+    // 1. Sleigh runners (gold)
+    std::vector<QPointF> runners;
+    drawRotatedQuad(runners, static_cast<float>(pt(-18.0f, 10.0f).x()), static_cast<float>(pt(-18.0f, 10.0f).y()),
+                    36.0f, 2.4f, 0.0f);
+    drawRotatedQuad(runners, static_cast<float>(pt(-2.0f, 7.0f).x()), static_cast<float>(pt(-2.0f, 7.0f).y()),
+                    8.0f, 2.2f, -dir * 0.65f);
+    drawColoredTriangles(viewport, runners, QVector4D(0.96f, 0.78f, 0.20f, 0.99f));
+
+    // 2. Crimson Sleigh Body + Gift Sack
+    const QPointF sackP = pt(-26.0f, -5.0f);
+    drawDisc(viewport, static_cast<float>(sackP.x()), static_cast<float>(sackP.y()), 7.5f,
+             QVector4D(0.62f, 0.36f, 0.16f, 0.99f));
+
+    std::vector<QPointF> sleigh = {
+        pt(-34.0f, 7.0f), pt(-4.0f, 7.0f), pt(-2.0f, -5.0f),
+        pt(-34.0f, 7.0f), pt(-2.0f, -5.0f), pt(-32.0f, -7.0f),
+    };
+    drawColoredTriangles(viewport, sleigh, QVector4D(0.82f, 0.12f, 0.16f, 0.99f));
+
+    // Gold trim along sleigh rim
+    std::vector<QPointF> sleighTrim = {
+        pt(-32.5f, -7.0f), pt(-2.0f, -5.0f), pt(-2.0f, -3.0f),
+        pt(-32.5f, -7.0f), pt(-2.0f, -3.0f), pt(-32.5f, -5.0f),
+    };
+    drawColoredTriangles(viewport, sleighTrim, QVector4D(0.98f, 0.80f, 0.22f, 0.99f));
+
+    // 3. Santa Claus in Sleigh
+    const QPointF santaTorso = pt(-16.0f, -7.0f);
+    drawDisc(viewport, static_cast<float>(santaTorso.x()), static_cast<float>(santaTorso.y()), 6.5f,
+             QVector4D(0.88f, 0.14f, 0.18f, 0.99f));
+    const QPointF santaHead = pt(-15.0f, -15.5f);
+    drawDisc(viewport, static_cast<float>(santaHead.x()), static_cast<float>(santaHead.y()), 4.5f,
+             QVector4D(0.99f, 0.82f, 0.72f, 0.99f));
+    // White beard
+    const QPointF beard = pt(-14.0f, -12.5f);
+    drawDisc(viewport, static_cast<float>(beard.x()), static_cast<float>(beard.y()), 4.2f,
+             QVector4D(0.98f, 0.99f, 1.0f, 0.99f));
+    // Santa hat
+    std::vector<QPointF> santaHat = {
+        pt(-19.5f, -17.5f), pt(-10.5f, -17.5f), pt(-21.0f, -24.5f),
+    };
+    drawColoredTriangles(viewport, santaHat, QVector4D(0.86f, 0.14f, 0.18f, 0.99f));
+    drawDisc(viewport, static_cast<float>(pt(-21.0f, -24.5f).x()), static_cast<float>(pt(-21.0f, -24.5f).y()),
+             2.0f, QVector4D(0.98f, 0.99f, 1.0f, 1.0f));
+
+    // 4. Golden Reins
+    std::vector<QPointF> reins = {
+        pt(-4.0f, -4.0f), pt(54.0f, -3.0f), pt(54.0f, -1.6f),
+        pt(-4.0f, -4.0f), pt(54.0f, -1.6f), pt(-4.0f, -2.6f),
+    };
+    drawColoredTriangles(viewport, reins, QVector4D(0.95f, 0.78f, 0.25f, 0.80f));
+
+    // 5. Two Galloping Reindeer (with Rudolph's glowing red nose on the lead reindeer!)
+    for (int r = 0; r < 2; ++r) {
+        const float rx = 24.0f + r * 28.0f;
+        const float ry = -2.0f + std::sin(santa.phase * 4.0f + r * 1.4f) * 2.5f;
+        const float legSwing = std::sin(santa.phase * 11.0f + r * 1.6f) * 0.55f;
+
+        // Reindeer legs
+        std::vector<QPointF> legs;
+        drawRotatedQuad(legs, static_cast<float>(pt(rx - 5.0f, ry + 6.0f).x()),
+                        static_cast<float>(pt(rx - 5.0f, ry + 6.0f).y()), 2.4f, 8.5f, legSwing);
+        drawRotatedQuad(legs, static_cast<float>(pt(rx + 5.0f, ry + 6.0f).x()),
+                        static_cast<float>(pt(rx + 5.0f, ry + 6.0f).y()), 2.4f, 8.5f, -legSwing);
+        drawColoredTriangles(viewport, legs, QVector4D(0.46f, 0.28f, 0.14f, 0.99f));
+
+        // Body & Neck & Head
+        std::vector<QPointF> deerBody;
+        drawRotatedQuad(deerBody, static_cast<float>(pt(rx, ry).x()),
+                        static_cast<float>(pt(rx, ry).y()), 14.0f, 6.5f, 0.0f);
+        drawRotatedQuad(deerBody, static_cast<float>(pt(rx + 6.5f, ry - 4.5f).x()),
+                        static_cast<float>(pt(rx + 6.5f, ry - 4.5f).y()), 4.5f, 7.5f, -dir * 0.35f);
+        drawColoredTriangles(viewport, deerBody, QVector4D(0.54f, 0.34f, 0.18f, 0.99f));
+
+        const QPointF headP = pt(rx + 9.0f, ry - 8.5f);
+        drawDisc(viewport, static_cast<float>(headP.x()), static_cast<float>(headP.y()), 3.6f,
+                 QVector4D(0.56f, 0.36f, 0.20f, 0.99f));
+
+        // Antlers
+        std::vector<QPointF> antlers;
+        drawRotatedQuad(antlers, static_cast<float>(pt(rx + 7.5f, ry - 13.5f).x()),
+                        static_cast<float>(pt(rx + 7.5f, ry - 13.5f).y()), 1.5f, 6.0f, -dir * 0.28f);
+        drawColoredTriangles(viewport, antlers, QVector4D(0.76f, 0.62f, 0.44f, 0.98f));
+
+        // Lead reindeer = Rudolph's glowing red nose!
+        if (r == 1) {
+            const QPointF noseP = pt(rx + 12.6f, ry - 8.0f);
+            drawDisc(viewport, static_cast<float>(noseP.x()), static_cast<float>(noseP.y()), 4.2f,
+                     QVector4D(0.95f * 0.35f, 0.12f * 0.35f, 0.12f * 0.35f, 0.35f));
+            drawDisc(viewport, static_cast<float>(noseP.x()), static_cast<float>(noseP.y()), 2.2f,
+                     QVector4D(1.0f, 0.16f, 0.16f, 1.0f));
+        }
     }
 }
 

@@ -2,6 +2,7 @@ set(opensnow_effect_SOURCES
     snoweffect.cpp
     snowphysics.cpp
     snowrenderer.cpp
+    resources.qrc
 )
 
 list(APPEND CMAKE_AUTOMOC_MACRO_NAMES

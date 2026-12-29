@@ -40,7 +40,7 @@ public:
     void grabbedKeyboardEvent(QKeyEvent *e) override;
 
 public Q_SLOTS:
-    int apiVersion() const { return 3; }
+    int apiVersion() const { return 5; }
     void setEnabled(bool enabled);
     bool isEnabled() const;
 
@@ -56,6 +56,9 @@ public Q_SLOTS:
     void setDepth3D(bool enabled);
     void setCollectDockSides(bool collect);
     void setSculptMode(bool sculpt);
+    void setReduceWindowSnow(bool reduce);
+    void setIgnoreFocusedWindow(bool ignore);
+    void setCancelBottomSnow(bool cancel);
 
     void spawnBulldozer();
     void setBulldozerEnabled(bool enabled);
@@ -63,6 +66,8 @@ public Q_SLOTS:
     void steerBulldozer(double dir);
     void clearSnow();
     void clearSnowmen();
+    void spawnChristmasTree();
+    void spawnSanta();
     QVariantMap getSettings() const;
 
 private Q_SLOTS:

@@ -89,6 +89,12 @@ void SnowPhysics::removeWindow(KWin::EffectWindow *w)
             m_bulldozer.vy = 0.0f;
         }
     }
+    for (auto &cap : m_droppedCaps) {
+        if (cap.attachedWindow == w) {
+            cap.attachedWindow = nullptr;
+            cap.grounded = false;
+        }
+    }
     if (m_cursorRollWindow == w) {
         m_cursorRollWindow = nullptr;
         m_cursorRollAccum = 0.0f;
@@ -102,6 +108,11 @@ void SnowPhysics::clearSnow()
         std::fill(s.bins.begin(), s.bins.end(), 0.0f);
     }
     m_snowballs.clear();
+    m_droppedCaps.clear();
+    m_trees.clear();
+    std::fill(m_deepSnow.colHeight.begin(), m_deepSnow.colHeight.end(), 0.0f);
+    std::fill(m_deepSnow.carved.begin(), m_deepSnow.carved.end(), 0);
+    m_deepSnow.maxHeight = 0.0f;
     m_grabbedBallIdx = -1;
 }
 
@@ -111,6 +122,8 @@ void SnowPhysics::clearSnowmen()
         spawnBurst(sm.x, sm.y - sm.baseR, 28, 1.3f, DepthBand::Foreground);
     }
     m_snowmen.clear();
+    m_droppedCaps.clear();
+    m_grabbedSnowmanIdx = -1;
 }
 
 void SnowPhysics::spawnCascadeFromBins(const QRectF &geom, const std::vector<float> &bins, float initVy)
@@ -294,6 +307,7 @@ void SnowPhysics::syncSurfaces(const std::vector<QRectF> &screens,
             SurfaceSnow s;
             s.window = col.window;
             s.isDock = col.isDock;
+            s.isActive = col.isActive;
             s.geom = col.geom;
             s.prevGeom = col.geom;
             s.footprintGeom = col.footprintGeom.isNull() ? col.geom : col.footprintGeom;
@@ -314,6 +328,7 @@ void SnowPhysics::syncSurfaces(const std::vector<QRectF> &screens,
             s.geom = col.geom;
             s.footprintGeom = col.footprintGeom.isNull() ? col.geom : col.footprintGeom;
             s.isDock = col.isDock;
+            s.isActive = col.isActive;
             s.stackingOrder = col.stackingOrder;
             s.baseDrop = col.baseDrop;
             if (static_cast<int>(s.baseDrop.size()) != targetBins) {
@@ -557,7 +572,14 @@ void SnowPhysics::updateFlakes(float dt, const QRectF &virtualBounds,
         // Only Midground & Foreground flakes collide with window tops / dock
         bool landed = false;
         if (f.band != DepthBand::Background && f.vy > 0.0f) {
+            const bool cancelBottom = m_settings.ignoreFocusedWindow && m_settings.cancelBottomSnow;
             for (SurfaceSnow *surf : sortedSurfaces) {
+                if (m_settings.ignoreFocusedWindow && !surf->isDock && surf->isActive) {
+                    continue;
+                }
+                if (cancelBottom && surf->isDock) {
+                    continue;
+                }
                 const float sLeft = static_cast<float>(surf->geom.left());
                 const float sRight = static_cast<float>(surf->geom.right());
                 if (f.x < sLeft || f.x > sRight) {
@@ -592,13 +614,19 @@ void SnowPhysics::updateFlakes(float dt, const QRectF &virtualBounds,
                         !isPointOccludedByHigherWindow(f.x, sTop, surf->stackingOrder, colliders)) {
                         int bin = static_cast<int>((f.x - sLeft) / SurfaceSnow::kBinWidth);
                         if (bin >= 0 && bin < surf->binCount()) {
-                            float add = 0.85f * (0.6f + 0.4f * m_settings.flakeSize);
-                            surf->bins[bin] = std::min(SurfaceSnow::kMaxThickness, surf->bins[bin] + add);
+                            float scale = 1.0f;
+                            float maxCap = SurfaceSnow::kMaxThickness;
+                            if (m_settings.reduceWindowSnow && !surf->isDock) {
+                                scale = surf->isActive ? 0.80f : 0.88f;
+                                maxCap = SurfaceSnow::kMaxThickness * scale;
+                            }
+                            float add = 0.85f * (0.6f + 0.4f * m_settings.flakeSize) * scale;
+                            surf->bins[bin] = std::min(maxCap, surf->bins[bin] + add);
                             if (bin > 0) {
-                                surf->bins[bin - 1] = std::min(SurfaceSnow::kMaxThickness, surf->bins[bin - 1] + add * 0.5f);
+                                surf->bins[bin - 1] = std::min(maxCap, surf->bins[bin - 1] + add * 0.5f);
                             }
                             if (bin + 1 < surf->binCount()) {
-                                surf->bins[bin + 1] = std::min(SurfaceSnow::kMaxThickness, surf->bins[bin + 1] + add * 0.5f);
+                                surf->bins[bin + 1] = std::min(maxCap, surf->bins[bin + 1] + add * 0.5f);
                             }
                             landed = true;
                             f.active = false;
@@ -614,7 +642,8 @@ void SnowPhysics::updateFlakes(float dt, const QRectF &virtualBounds,
         }
 
         // Floor collision (sides of dock vs Void mode; full floor when fullscreen covers dock)
-        if (f.band != DepthBand::Background && f.vy > 0.0f) {
+        const bool allowFloorPile = !(m_settings.ignoreFocusedWindow && m_settings.cancelBottomSnow);
+        if (allowFloorPile && f.band != DepthBand::Background && f.vy > 0.0f) {
             SurfaceSnow *floorSurf = findFloorForX(f.x, f.y);
             if (floorSurf && f.y >= static_cast<float>(floorSurf->geom.top()) - 50.0f) {
                 // Check if this x is occupied by any visible bottom dock
@@ -758,13 +787,20 @@ void SnowPhysics::updateSurfaceRelaxation(float dt, const std::vector<WindowColl
             continue;
         }
 
-        // In Void mode, clear/drop floor snow outside dock
-        if (s.isFloor && !m_settings.collectDockSides) {
+        // In Void mode or when bottom snow piling is cancelled, clear bottom snow
+        const bool cancelBottom = m_settings.ignoreFocusedWindow && m_settings.cancelBottomSnow;
+        if ((s.isFloor && !m_settings.collectDockSides) || (cancelBottom && (s.isFloor || s.isDock))) {
             for (int i = 0; i < s.binCount(); ++i) {
-                if (s.bins[i] > 0.5f) {
-                    s.bins[i] = std::max(0.0f, s.bins[i] - 45.0f * dt);
+                if (s.bins[i] > 0.0f) {
+                    s.bins[i] = std::max(0.0f, s.bins[i] - 60.0f * dt);
                 }
             }
+            continue;
+        }
+
+        // When ignoring focused window snow, clear bins on active window
+        if (m_settings.ignoreFocusedWindow && !s.isFloor && !s.isDock && s.isActive) {
+            std::fill(s.bins.begin(), s.bins.end(), 0.0f);
             continue;
         }
 
@@ -853,6 +889,9 @@ void SnowPhysics::updateSurfaceRelaxation(float dt, const std::vector<WindowColl
                     const float spill = s.bins[i] - maxHold;
                     s.bins[i] = maxHold;
                     if (spill > 0.35f && m_flakes.size() < kMaxFlakes) {
+                        if (m_settings.reduceWindowSnow && !s.isDock && rand01() < (s.isActive ? 0.20f : 0.12f)) {
+                            continue;
+                        }
                         const float bx = sLeft + (i + 0.5f) * SurfaceSnow::kBinWidth;
                         const float outDir = (i < n / 2) ? -1.0f : 1.0f;
                         Snowflake f;
@@ -946,7 +985,13 @@ void SnowPhysics::updateCursor(const QPointF &pos, float dt)
     if (m_grabbedBallIdx < 0 && !m_bulldozer.grabbed && !m_settings.sculptMode && speed > 70.0f) {
         bool inSnowPile = false;
         for (auto &s : m_surfaces) {
-            if (s.isFloor && !m_settings.collectDockSides) {
+            if (s.isFloor && (!m_settings.collectDockSides || (m_settings.ignoreFocusedWindow && m_settings.cancelBottomSnow))) {
+                continue;
+            }
+            if (m_settings.ignoreFocusedWindow && !s.isFloor && !s.isDock && s.isActive) {
+                continue;
+            }
+            if (m_settings.ignoreFocusedWindow && m_settings.cancelBottomSnow && s.isDock) {
                 continue;
             }
             if (cx < s.geom.left() + 8.0 || cx > s.geom.right() - 8.0) {
@@ -1009,6 +1054,34 @@ void SnowPhysics::updateCursor(const QPointF &pos, float dt)
     }
 }
 
+void SnowPhysics::depositSnowPileAt(SurfaceSnow &s, float x, float radius, float totalMass)
+{
+    if (s.bins.empty() || totalMass <= 0.0f) {
+        return;
+    }
+    const float left = static_cast<float>(s.geom.left());
+    const int minB = std::max(0, static_cast<int>((x - radius - left) / SurfaceSnow::kBinWidth));
+    const int maxB = std::min(s.binCount() - 1, static_cast<int>((x + radius - left) / SurfaceSnow::kBinWidth));
+    if (minB > maxB) {
+        return;
+    }
+    float weightSum = 0.0f;
+    for (int b = minB; b <= maxB; ++b) {
+        float bx = left + (b + 0.5f) * SurfaceSnow::kBinWidth;
+        float t = std::max(0.0f, 1.0f - std::abs(bx - x) / std::max(radius, 1.0f));
+        weightSum += t * t;
+    }
+    if (weightSum <= 0.001f) {
+        return;
+    }
+    for (int b = minB; b <= maxB; ++b) {
+        float bx = left + (b + 0.5f) * SurfaceSnow::kBinWidth;
+        float t = std::max(0.0f, 1.0f - std::abs(bx - x) / std::max(radius, 1.0f));
+        float add = totalMass * (t * t) / weightSum;
+        s.bins[b] = std::min(SurfaceSnow::kMaxThickness, s.bins[b] + add);
+    }
+}
+
 bool SnowPhysics::tryGrabInteractiveItem(const QPointF &pos)
 {
     if (!m_settings.enabled) {
@@ -1034,13 +1107,37 @@ bool SnowPhysics::tryGrabInteractiveItem(const QPointF &pos)
         }
     }
 
-    // 2. Check existing snowballs
+    // 2. Check existing snowmen (grab & drag anywhere!)
+    for (int i = static_cast<int>(m_snowmen.size()) - 1; i >= 0; --i) {
+        auto &sm = m_snowmen[i];
+        const float totalH = sm.baseR * 1.72f + sm.midR * 1.48f + sm.headR * 2.0f;
+        if (std::abs(px - sm.x) <= sm.baseR * 1.35f &&
+            py >= sm.y - totalH - 10.0f &&
+            py <= sm.y + 8.0f) {
+            sm.grabbed = true;
+            sm.attachedWindow = nullptr;
+            sm.onFloor = false;
+            sm.sinking = false;
+            sm.sinkDepth = 0.0f;
+            sm.vy = 0.0f;
+            sm.vx = 0.0f;
+            sm.peakY = sm.y;
+            sm.grabOffsetX = sm.x - px;
+            sm.grabOffsetY = sm.y - py;
+            m_grabbedSnowmanIdx = i;
+            m_grabLastPos = pos;
+            return true;
+        }
+    }
+
+    // 3. Check existing snowballs
     for (int i = static_cast<int>(m_snowballs.size()) - 1; i >= 0; --i) {
         auto &b = m_snowballs[i];
         if (std::hypot(px - b.x, py - b.y) <= b.radius + 12.0f) {
             b.grabbed = true;
             b.grounded = false;
             b.attachedWindow = nullptr;
+            b.peakY = b.y;
             m_grabbedBallIdx = i;
             m_grabLastPos = pos;
             return true;
@@ -1067,6 +1164,19 @@ void SnowPhysics::moveInteractiveGrab(const QPointF &pos)
         return;
     }
 
+    if (m_grabbedSnowmanIdx >= 0 && m_grabbedSnowmanIdx < static_cast<int>(m_snowmen.size())) {
+        auto &sm = m_snowmen[m_grabbedSnowmanIdx];
+        const float px = static_cast<float>(pos.x());
+        const float py = static_cast<float>(pos.y());
+        const float dx = px - static_cast<float>(m_grabLastPos.x());
+        sm.x = px + sm.grabOffsetX;
+        sm.y = py + sm.grabOffsetY;
+        sm.peakY = std::min(sm.peakY, sm.y);
+        sm.wobbleAngle = std::clamp(-dx * 0.015f, -0.28f, 0.28f);
+        m_grabLastPos = pos;
+        return;
+    }
+
     if (m_grabbedBallIdx >= 0) {
         onPointerMove(pos);
     }
@@ -1087,6 +1197,18 @@ void SnowPhysics::releaseInteractiveGrab(const QPointF &pos)
         return;
     }
 
+    if (m_grabbedSnowmanIdx >= 0 && m_grabbedSnowmanIdx < static_cast<int>(m_snowmen.size())) {
+        auto &sm = m_snowmen[m_grabbedSnowmanIdx];
+        sm.grabbed = false;
+        sm.x = static_cast<float>(pos.x()) + sm.grabOffsetX;
+        sm.y = static_cast<float>(pos.y()) + sm.grabOffsetY;
+        sm.peakY = sm.y;
+        sm.vx = std::clamp(static_cast<float>(m_cursorVel.x()) * 0.22f, -200.0f, 200.0f);
+        sm.vy = std::clamp(static_cast<float>(m_cursorVel.y()) * 0.22f, -160.0f, 200.0f);
+        m_grabbedSnowmanIdx = -1;
+        return;
+    }
+
     if (m_grabbedBallIdx >= 0) {
         onPointerUp(pos, Qt::LeftButton);
     }
@@ -1094,7 +1216,9 @@ void SnowPhysics::releaseInteractiveGrab(const QPointF &pos)
 
 bool SnowPhysics::hasInteractiveGrab() const
 {
-    return m_bulldozer.grabbed || (m_grabbedBallIdx >= 0 && m_grabbedBallIdx < static_cast<int>(m_snowballs.size()));
+    return m_bulldozer.grabbed
+        || (m_grabbedSnowmanIdx >= 0 && m_grabbedSnowmanIdx < static_cast<int>(m_snowmen.size()))
+        || (m_grabbedBallIdx >= 0 && m_grabbedBallIdx < static_cast<int>(m_snowballs.size()));
 }
 
 bool SnowPhysics::onPointerDown(const QPointF &pos, Qt::MouseButton button)
@@ -1131,7 +1255,12 @@ bool SnowPhysics::onPointerDown(const QPointF &pos, Qt::MouseButton button)
         return false;
     }
 
-    // 1. Check if grabbing the bulldozer or an existing snowball
+    // 0. Check if clicking a standing Christmas tree to chop it down
+    if (tryCutTreeAt(pos)) {
+        return true;
+    }
+
+    // 1. Check if grabbing the bulldozer, snowman, or an existing snowball
     if (tryGrabInteractiveItem(pos)) {
         return true;
     }
@@ -1141,6 +1270,7 @@ bool SnowPhysics::onPointerDown(const QPointF &pos, Qt::MouseButton button)
     Snowball nb;
     nb.x = px;
     nb.y = py;
+    nb.peakY = py;
     nb.radius = (initialScoop > 0.5f) ? std::clamp(8.0f + initialScoop * 0.45f, 8.0f, 18.0f) : 9.0f;
     nb.grabbed = true;
     m_snowballs.push_back(nb);
@@ -1151,7 +1281,7 @@ bool SnowPhysics::onPointerDown(const QPointF &pos, Qt::MouseButton button)
 
 void SnowPhysics::onPointerMove(const QPointF &pos)
 {
-    if (m_bulldozer.grabbed) {
+    if (m_bulldozer.grabbed || m_grabbedSnowmanIdx >= 0) {
         moveInteractiveGrab(pos);
         return;
     }
@@ -1167,6 +1297,7 @@ void SnowPhysics::onPointerMove(const QPointF &pos)
 
     b.x = px;
     b.y = py;
+    b.peakY = std::min(b.peakY, py);
     b.rotation += dx * 0.06f;
 
     if (moveDist > 2.0f) {
@@ -1187,7 +1318,7 @@ void SnowPhysics::onPointerUp(const QPointF &pos, Qt::MouseButton button)
     if (button != Qt::LeftButton) {
         return;
     }
-    if (m_bulldozer.grabbed) {
+    if (m_bulldozer.grabbed || m_grabbedSnowmanIdx >= 0) {
         releaseInteractiveGrab(pos);
         return;
     }
@@ -1198,6 +1329,7 @@ void SnowPhysics::onPointerUp(const QPointF &pos, Qt::MouseButton button)
     b.grabbed = false;
     b.x = static_cast<float>(pos.x());
     b.y = static_cast<float>(pos.y());
+    b.peakY = b.y;
     b.vx = std::clamp(static_cast<float>(m_cursorVel.x()) * 0.25f, -260.0f, 260.0f);
     b.vy = std::clamp(static_cast<float>(m_cursorVel.y()) * 0.25f, -260.0f, 260.0f);
     m_grabbedBallIdx = -1;
@@ -1231,11 +1363,46 @@ void SnowPhysics::updateSnowballs(float dt, const QRectF &virtualBounds,
             }
         }
 
+        if (b.grounded && !b.attachedWindow) {
+            bool onBall = false;
+            for (size_t j = 0; j < m_snowballs.size(); ++j) {
+                if (j == i || m_snowballs[j].grabbed || !m_snowballs[j].grounded) {
+                    continue;
+                }
+                const auto &other = m_snowballs[j];
+                if (std::abs(b.x - other.x) <= (b.radius + other.radius) * 0.95f &&
+                    std::abs((b.y + b.radius) - (other.y - other.radius)) <= b.radius * 0.6f + 6.0f) {
+                    onBall = true;
+                    break;
+                }
+            }
+            const bool onFloor = (b.y + b.radius >= vBottom - 4.0f);
+            if (onBall || onFloor) {
+                if (!onBall && onFloor) {
+                    b.y = vBottom - b.radius + 1.0f;
+                }
+                if (std::abs(b.vx) > 0.5f) {
+                    b.vx *= std::max(0.0f, 1.0f - 4.5f * dt);
+                    b.x = std::clamp(b.x + b.vx * dt,
+                                     static_cast<float>(virtualBounds.left()) + b.radius,
+                                     static_cast<float>(virtualBounds.right()) - b.radius);
+                    b.rotation += b.vx * dt * 0.04f;
+                } else {
+                    b.vx = 0.0f;
+                }
+                b.vy = 0.0f;
+                b.peakY = b.y;
+                continue;
+            }
+            b.grounded = false;
+        }
+
         b.vy += kGravity * dt;
         b.vx *= std::max(0.0f, 1.0f - 1.5f * dt);
         const float prevBottom = b.y + b.radius;
         b.x += b.vx * dt;
         b.y += b.vy * dt;
+        b.peakY = std::min(b.peakY, b.y);
         b.rotation += b.vx * dt * 0.04f;
 
         // Stack cleanly on top of another grounded snowball (floor OR window!)
@@ -1265,32 +1432,55 @@ void SnowPhysics::updateSnowballs(float dt, const QRectF &virtualBounds,
             }
         }
 
-        // Land on window/dock tops
+        // Land or shatter on window/dock tops (sorted frontmost-first)
         if (!b.grounded && b.vy > 0.0f) {
-            for (const auto &c : colliders) {
+            for (int ci = static_cast<int>(colliders.size()) - 1; ci >= 0; --ci) {
+                const auto &c = colliders[ci];
                 if (b.x >= c.geom.left() && b.x <= c.geom.right()) {
                     float topY = static_cast<float>(c.geom.top());
                     if (prevBottom <= topY + 6.0f && b.y + b.radius >= topY) {
-                        b.y = topY - b.radius + 1.5f;
-                        b.vy = 0.0f;
-                        b.vx *= 0.4f;
-                        b.grounded = true;
-                        b.attachedWindow = c.window;
-                        b.localX = b.x - static_cast<float>(c.geom.left());
-                        b.localY = -b.radius + 1.5f;
+                        const float fallDist = (topY - b.radius) - b.peakY;
+                        if (fallDist >= 110.0f || b.vy >= 230.0f) {
+                            // Dropped from high up -> shatter on window/dock and spread snow!
+                            for (auto &surf : m_surfaces) {
+                                if (!surf.isFloor && surf.window == c.window) {
+                                    depositSnowPileAt(surf, b.x, b.radius * 2.6f, b.radius * 4.5f);
+                                    break;
+                                }
+                            }
+                            spawnBurst(b.x, topY - 4.0f, std::clamp(static_cast<int>(b.radius * 1.8f), 14, 34), 1.35f);
+                            b.radius = -1.0f;
+                        } else {
+                            b.y = topY - b.radius + 1.5f;
+                            b.vy = 0.0f;
+                            b.vx *= 0.4f;
+                            b.grounded = true;
+                            b.attachedWindow = c.window;
+                            b.localX = b.x - static_cast<float>(c.geom.left());
+                            b.localY = -b.radius + 1.5f;
+                        }
                         break;
                     }
                 }
             }
         }
 
-        // Land on floor (if collectDockSides is enabled)
-        if (!b.grounded && b.y + b.radius >= vBottom) {
+        // Land or shatter on floor (if collectDockSides is enabled)
+        if (b.radius > 0.0f && !b.grounded && b.y + b.radius >= vBottom) {
             if (m_settings.collectDockSides) {
-                b.y = vBottom - b.radius + 1.0f;
-                b.vy = 0.0f;
-                b.vx *= 0.5f;
-                b.grounded = true;
+                const float fallDist = (vBottom - b.radius) - b.peakY;
+                if (fallDist >= 130.0f || b.vy >= 250.0f) {
+                    if (SurfaceSnow *fs = findFloorForX(b.x, vBottom)) {
+                        depositSnowPileAt(*fs, b.x, b.radius * 2.6f, b.radius * 4.5f);
+                    }
+                    spawnBurst(b.x, vBottom - 4.0f, std::clamp(static_cast<int>(b.radius * 1.8f), 14, 34), 1.35f);
+                    b.radius = -1.0f;
+                } else {
+                    b.y = vBottom - b.radius + 1.0f;
+                    b.vy = 0.0f;
+                    b.vx *= 0.5f;
+                    b.grounded = true;
+                }
             } else if (b.y - b.radius > vBottom + 30.0f) {
                 // Fell into void
                 b.radius = -1.0f;
@@ -1377,13 +1567,34 @@ void SnowPhysics::tryMergeSnowballsIntoSnowman()
     }
 }
 
-void SnowPhysics::updateSnowmen(float dt, const QRectF &virtualBounds)
+void SnowPhysics::updateSnowmen(float dt, const QRectF &virtualBounds,
+                                  const std::vector<WindowCollider> &colliders)
 {
     const float vBottom = static_cast<float>(virtualBounds.bottom());
     const float rad = m_settings.windDirectionDeg * (kPi / 180.0f);
     const float windPush = (m_settings.windSpeed * std::cos(rad)) * 0.0012f;
 
-    for (auto &sm : m_snowmen) {
+    for (int idx = static_cast<int>(m_snowmen.size()) - 1; idx >= 0; --idx) {
+        auto &sm = m_snowmen[idx];
+        if (sm.grabbed) {
+            continue;
+        }
+
+        if (sm.sinking) {
+            sm.sinkDepth += 38.0f * dt;
+            if (rand01() < 0.25f) {
+                spawnBurst(sm.x + randRange(-sm.baseR * 0.5f, sm.baseR * 0.5f), sm.y - 2.0f, 1, 0.35f);
+            }
+            const float fullH = sm.baseR * 1.72f + sm.midR * 1.48f + sm.headR * 2.2f + 10.0f;
+            if (sm.sinkDepth >= fullH) {
+                m_snowmen.erase(m_snowmen.begin() + idx);
+                if (m_grabbedSnowmanIdx > idx) {
+                    --m_grabbedSnowmanIdx;
+                }
+            }
+            continue;
+        }
+
         if (sm.attachedWindow) {
             const SurfaceSnow *surf = surfaceForWindow(sm.attachedWindow);
             if (surf) {
@@ -1392,17 +1603,86 @@ void SnowPhysics::updateSnowmen(float dt, const QRectF &virtualBounds)
                 if (sm.x < surf->geom.left() || sm.x > surf->geom.right()) {
                     sm.attachedWindow = nullptr;
                     sm.onFloor = false;
+                    sm.peakY = sm.y;
                 }
             } else {
                 sm.attachedWindow = nullptr;
                 sm.onFloor = false;
+                sm.peakY = sm.y;
             }
         } else if (!sm.onFloor) {
-            sm.y += 220.0f * dt;
-            if (sm.y >= vBottom) {
-                if (m_settings.collectDockSides) {
-                    sm.y = vBottom;
-                    sm.onFloor = true;
+            sm.vy += kGravity * dt;
+            sm.vx *= std::max(0.0f, 1.0f - 1.2f * dt);
+            const float prevY = sm.y;
+            sm.x += sm.vx * dt;
+            sm.y += sm.vy * dt;
+            sm.peakY = std::min(sm.peakY, sm.y);
+
+            // Check landing / shatter on window or dock tops
+            bool handled = false;
+            if (sm.vy > 0.0f) {
+                for (int ci = static_cast<int>(colliders.size()) - 1; ci >= 0; --ci) {
+                    const auto &c = colliders[ci];
+                    if (sm.x >= c.geom.left() && sm.x <= c.geom.right()) {
+                        const float topY = static_cast<float>(c.geom.top());
+                        if (prevY <= topY + 8.0f && sm.y >= topY) {
+                            const float fallDist = topY - sm.peakY;
+                            if (fallDist >= 120.0f || sm.vy >= 240.0f) {
+                                // High fall on window/dock -> snowman shatters, spreads snow, and leaves Santa cap behind!
+                                for (auto &surf : m_surfaces) {
+                                    if (!surf.isFloor && surf.window == c.window) {
+                                        depositSnowPileAt(surf, sm.x, sm.baseR * 2.5f, sm.baseR * 6.0f);
+                                        break;
+                                    }
+                                }
+                                spawnBurst(sm.x, topY - sm.baseR * 0.8f, 34, 1.4f);
+
+                                DroppedCap cap;
+                                cap.x = sm.x;
+                                cap.y = topY - 1.0f;
+                                cap.vx = randRange(-25.0f, 25.0f);
+                                cap.vy = -30.0f;
+                                cap.angle = randRange(-0.22f, 0.22f);
+                                cap.radius = sm.headR;
+                                cap.facing = sm.facing;
+                                cap.attachedWindow = c.window;
+                                cap.localX = sm.x - static_cast<float>(c.geom.left());
+                                cap.grounded = true;
+                                m_droppedCaps.push_back(cap);
+
+                                m_snowmen.erase(m_snowmen.begin() + idx);
+                                if (m_grabbedSnowmanIdx > idx) {
+                                    --m_grabbedSnowmanIdx;
+                                }
+                                handled = true;
+                            } else {
+                                sm.y = topY + 1.5f;
+                                sm.vy = 0.0f;
+                                sm.vx = 0.0f;
+                                sm.attachedWindow = c.window;
+                                sm.localX = sm.x - static_cast<float>(c.geom.left());
+                                sm.wobbleVel = 4.5f;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if (handled) {
+                continue;
+            }
+
+            // Bottom screen floor: sink down into the bottom snow!
+            if (!sm.attachedWindow && sm.y >= vBottom) {
+                const float fallDist = vBottom - sm.peakY;
+                sm.y = vBottom;
+                sm.vy = 0.0f;
+                sm.vx = 0.0f;
+                sm.onFloor = true;
+                if (fallDist >= 75.0f || !m_settings.collectDockSides) {
+                    sm.sinking = true;
+                    sm.sinkDepth = 0.0f;
+                    spawnBurst(sm.x, vBottom - 4.0f, 16, 0.8f);
                 }
             }
         }
@@ -1415,8 +1695,412 @@ void SnowPhysics::updateSnowmen(float dt, const QRectF &virtualBounds)
     }
 
     m_snowmen.erase(std::remove_if(m_snowmen.begin(), m_snowmen.end(),
-                                   [vBottom](const Snowman &sm) { return sm.y > vBottom + 120.0f; }),
+                                   [vBottom](const Snowman &sm) { return !sm.grabbed && sm.y > vBottom + 120.0f; }),
                     m_snowmen.end());
+}
+
+void SnowPhysics::updateDroppedCaps(float dt, const QRectF &virtualBounds,
+                                    const std::vector<WindowCollider> &colliders)
+{
+    const float vBottom = static_cast<float>(virtualBounds.bottom());
+    for (auto &cap : m_droppedCaps) {
+        cap.life -= dt;
+        if (cap.attachedWindow) {
+            const SurfaceSnow *surf = surfaceForWindow(cap.attachedWindow);
+            if (surf) {
+                cap.x = static_cast<float>(surf->geom.left()) + cap.localX;
+                cap.y = static_cast<float>(surf->geom.top()) + 1.0f;
+                if (cap.x < surf->geom.left() || cap.x > surf->geom.right()) {
+                    cap.attachedWindow = nullptr;
+                    cap.grounded = false;
+                }
+                continue;
+            }
+            cap.attachedWindow = nullptr;
+            cap.grounded = false;
+        }
+        if (!cap.grounded) {
+            cap.vy += kGravity * dt;
+            const float prevY = cap.y;
+            cap.x += cap.vx * dt;
+            cap.y += cap.vy * dt;
+            cap.angle += cap.vx * dt * 0.03f;
+            if (cap.vy > 0.0f) {
+                for (int ci = static_cast<int>(colliders.size()) - 1; ci >= 0; --ci) {
+                    const auto &c = colliders[ci];
+                    if (cap.x >= c.geom.left() && cap.x <= c.geom.right()) {
+                        const float topY = static_cast<float>(c.geom.top());
+                        if (prevY <= topY + 6.0f && cap.y >= topY) {
+                            cap.y = topY + 1.0f;
+                            cap.vy = 0.0f;
+                            cap.vx = 0.0f;
+                            cap.grounded = true;
+                            cap.attachedWindow = c.window;
+                            cap.localX = cap.x - static_cast<float>(c.geom.left());
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!cap.grounded && cap.y >= vBottom) {
+                cap.y = vBottom;
+                cap.vy = 0.0f;
+                cap.vx = 0.0f;
+                cap.grounded = true;
+            }
+        }
+    }
+    m_droppedCaps.erase(std::remove_if(m_droppedCaps.begin(), m_droppedCaps.end(),
+                                       [vBottom](const DroppedCap &c) { return c.life <= 0.0f || c.y > vBottom + 60.0f; }),
+                        m_droppedCaps.end());
+}
+
+void SnowPhysics::carveDeepSnow(float cx, float cy, float rx, float ry)
+{
+    if (m_deepSnow.cols <= 0 || m_deepSnow.rows <= 0) {
+        return;
+    }
+    const float cell = DeepSnowGrid::kCellSize;
+    const float bLeft = static_cast<float>(m_deepSnow.bounds.left());
+    const float bBottom = static_cast<float>(m_deepSnow.bounds.bottom());
+
+    int c0 = std::max(0, static_cast<int>(std::floor((cx - rx - bLeft) / cell)));
+    int c1 = std::min(m_deepSnow.cols - 1, static_cast<int>(std::floor((cx + rx - bLeft) / cell)));
+    int r0 = std::max(0, static_cast<int>(std::floor((bBottom - (cy + ry)) / cell)));
+    int r1 = std::min(m_deepSnow.rows - 1, static_cast<int>(std::floor((bBottom - (cy - ry)) / cell)));
+
+    for (int c = c0; c <= c1; ++c) {
+        float cellX = bLeft + (c + 0.5f) * cell;
+        float nx = (cellX - cx) / std::max(rx, 1.0f);
+        for (int r = r0; r <= r1; ++r) {
+            float cellY = bBottom - (r + 0.5f) * cell;
+            float ny = (cellY - cy) / std::max(ry, 1.0f);
+            if (nx * nx + ny * ny <= 1.05f) {
+                m_deepSnow.carved[r * m_deepSnow.cols + c] = 1;
+            }
+        }
+    }
+}
+
+void SnowPhysics::updateDeepSnow(float dt, const QRectF &virtualBounds, const std::vector<QRectF> &screens)
+{
+    const QRectF bounds = screens.empty() ? virtualBounds : screens.front();
+    const float cell = DeepSnowGrid::kCellSize;
+    const int wantCols = std::max(1, static_cast<int>(std::ceil(bounds.width() / cell)));
+    const int wantRows = std::max(1, static_cast<int>(std::ceil(bounds.height() / cell)));
+
+    if (m_deepSnow.cols != wantCols || m_deepSnow.rows != wantRows || m_deepSnow.bounds != bounds) {
+        m_deepSnow.cols = wantCols;
+        m_deepSnow.rows = wantRows;
+        m_deepSnow.bounds = bounds;
+        m_deepSnow.colHeight.assign(wantCols, 0.0f);
+        m_deepSnow.carved.assign(static_cast<size_t>(wantCols) * wantRows, 0);
+        m_deepSnow.maxHeight = 0.0f;
+    }
+
+    const float maxH = static_cast<float>(bounds.height());
+    const bool cancelBottom = m_settings.ignoreFocusedWindow && m_settings.cancelBottomSnow;
+    if (m_settings.meltRate <= 0.005f && !cancelBottom) {
+        // Melt == 0: snow gradually rises from bottom to cover the screen!
+        const float baseRise = (12.0f + 26.0f * m_settings.density) * dt;
+        for (int c = 0; c < m_deepSnow.cols; ++c) {
+            const float waveMod = 0.85f + 0.25f * std::sin(c * 0.16f + m_time * 0.35f);
+            m_deepSnow.colHeight[c] = std::min(maxH, m_deepSnow.colHeight[c] + baseRise * waveMod);
+        }
+        // Smooth columns gently
+        for (int c = 0; c + 1 < m_deepSnow.cols; ++c) {
+            float diff = m_deepSnow.colHeight[c] - m_deepSnow.colHeight[c + 1];
+            if (std::abs(diff) > 6.0f) {
+                float mv = diff * 0.22f;
+                m_deepSnow.colHeight[c] -= mv;
+                m_deepSnow.colHeight[c + 1] += mv;
+            }
+        }
+    } else if (m_deepSnow.maxHeight > 0.0f) {
+        // Melt > 0: quickly melt deep snow away
+        const float meltDrop = (45.0f + 95.0f * m_settings.meltRate) * dt;
+        for (int c = 0; c < m_deepSnow.cols; ++c) {
+            m_deepSnow.colHeight[c] = std::max(0.0f, m_deepSnow.colHeight[c] - meltDrop);
+            const int maxAliveR = static_cast<int>(std::floor(m_deepSnow.colHeight[c] / cell));
+            for (int r = std::max(0, maxAliveR + 1); r < m_deepSnow.rows; ++r) {
+                m_deepSnow.carved[r * m_deepSnow.cols + c] = 0;
+            }
+        }
+    }
+
+    float bestH = 0.0f;
+    for (float h : m_deepSnow.colHeight) {
+        bestH = std::max(bestH, h);
+    }
+    m_deepSnow.maxHeight = bestH;
+}
+
+bool SnowPhysics::tryCutTreeAt(const QPointF &pos)
+{
+    if (!m_settings.enabled) {
+        return false;
+    }
+    const float px = static_cast<float>(pos.x());
+    const float py = static_cast<float>(pos.y());
+    for (int i = static_cast<int>(m_trees.size()) - 1; i >= 0; --i) {
+        auto &t = m_trees[i];
+        if (t.cut || t.growth < 0.20f) {
+            continue;
+        }
+        const float visH = t.height * t.growth;
+        const float visW = t.width * t.growth;
+        if (std::abs(px - t.x) <= visW * 0.55f &&
+            py >= t.y - visH - 8.0f &&
+            py <= t.y + 8.0f) {
+            t.cut = true;
+            t.fallenOnGround = false;
+            t.groundRestTimer = 5.0f;
+            t.fadeAlpha = 1.0f;
+            // Fall away from the clicked side (or inward if near screen edge)
+            if (t.x < 100.0f) {
+                t.fallDir = 1.0f;
+            } else {
+                t.fallDir = (px <= t.x) ? 1.0f : -1.0f;
+            }
+            t.cutAngle = t.fallDir * 0.06f;
+            t.cutAngVel = t.fallDir * 0.65f;
+            spawnBurst(t.x, t.y - 10.0f, 22, 1.25f);
+            return true;
+        }
+    }
+    return false;
+}
+
+void SnowPhysics::spawnTreeNow()
+{
+    m_settings.collectDockSides = true;
+    m_forceSpawnTree = true;
+}
+
+void SnowPhysics::spawnSantaNow()
+{
+    m_forceSpawnSanta = true;
+}
+
+void SnowPhysics::updateTrees(float dt, const std::vector<QRectF> &screens, const std::vector<WindowCollider> &colliders)
+{
+    if (!m_settings.collectDockSides) {
+        m_trees.clear();
+        m_forceSpawnTree = false;
+        return;
+    }
+
+    const float rad = m_settings.windDirectionDeg * (kPi / 180.0f);
+    const float windPush = (m_settings.windSpeed * std::cos(rad)) * 0.0008f;
+
+    for (int i = static_cast<int>(m_trees.size()) - 1; i >= 0; --i) {
+        auto &t = m_trees[i];
+        if (t.cut) {
+            if (!t.fallenOnGround) {
+                constexpr float kFallStopAngle = 1.50f; // ~86 deg resting flat on floor
+                t.cutAngVel += t.fallDir * (std::sin(std::abs(t.cutAngle)) * 7.8f + 1.8f) * dt;
+                t.cutAngle += t.cutAngVel * dt;
+                if (std::abs(t.cutAngle) >= kFallStopAngle) {
+                    t.cutAngle = t.fallDir * kFallStopAngle;
+                    t.cutAngVel = 0.0f;
+                    t.fallenOnGround = true;
+                    t.groundRestTimer = 5.0f;
+                    t.swayVel = -t.fallDir * 1.4f;
+                    // Snow & pine needle impact puff where tree lands
+                    spawnBurst(t.x + t.fallDir * t.height * 0.42f, t.y - 8.0f, 16, 1.15f);
+                    spawnBurst(t.x + t.fallDir * t.height * 0.72f, t.y - 8.0f, 14, 1.10f);
+                }
+            } else {
+                // Impact bounce damping on ground
+                float bounceAcc = -t.swayAngle * 38.0f - t.swayVel * 9.0f;
+                t.swayVel += bounceAcc * dt;
+                t.swayAngle += t.swayVel * dt;
+
+                if (t.groundRestTimer > 0.0f) {
+                    t.groundRestTimer = std::max(0.0f, t.groundRestTimer - dt);
+                    t.fadeAlpha = 1.0f;
+                } else {
+                    t.fadeAlpha -= dt * 0.65f;
+                    if (t.fadeAlpha <= 0.0f) {
+                        m_trees.erase(m_trees.begin() + i);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if (t.life > 4.0f) {
+            const float prevG = t.growth;
+            t.growth = std::min(1.0f, t.growth + dt * 0.46f);
+            if (prevG < 0.94f && rand01() < dt * 7.5f) {
+                spawnBurst(t.x + randRange(-t.width * 0.25f, t.width * 0.25f),
+                           t.y - t.height * t.growth * 0.80f, 2, 0.45f);
+            }
+            t.fadeAlpha = 1.0f;
+        } else {
+            t.fadeAlpha = std::clamp(t.life / 4.0f, 0.0f, 1.0f);
+            t.growth = std::max(0.0f, t.growth - dt * 0.22f);
+        }
+        t.life -= dt;
+
+        // Wind sway spring
+        float accel = (windPush - t.swayAngle) * 28.0f - t.swayVel * 4.5f;
+        t.swayVel += accel * dt;
+        t.swayAngle += t.swayVel * dt;
+
+        if (t.life <= 0.0f) {
+            m_trees.erase(m_trees.begin() + i);
+        }
+    }
+
+    // Periodically or explicitly grow a festive Christmas tree on the left or right side of the dock
+    const bool forced = m_forceSpawnTree;
+    m_forceSpawnTree = false;
+    m_treeSpawnTimer -= dt;
+    if ((forced || (m_treeSpawnTimer <= 0.0f && m_trees.size() < 2)) && !screens.empty()) {
+        m_treeSpawnTimer = randRange(18.0f, 34.0f);
+        if (forced && m_trees.size() >= 2) {
+            m_trees.erase(m_trees.begin());
+        }
+
+        QRectF scr = screens.front();
+        const WindowCollider *dockCol = nullptr;
+        for (const auto &sRect : screens) {
+            for (const auto &c : colliders) {
+                if (c.isDock && c.geom.bottom() >= sRect.bottom() - 100.0 && sRect.intersects(c.geom)) {
+                    dockCol = &c;
+                    scr = sRect;
+                    break;
+                }
+            }
+            if (dockCol) {
+                break;
+            }
+        }
+
+        bool hasLeft = false;
+        bool hasRight = false;
+        for (const auto &t : m_trees) {
+            if (!t.cut) {
+                if (t.onLeftSide) hasLeft = true;
+                else hasRight = true;
+            }
+        }
+
+        auto addTree = [&](bool pickLeft, float tx, float th) {
+            ChristmasTree tree;
+            tree.onLeftSide = pickLeft;
+            tree.height = th;
+            tree.width = th * 0.58f;
+            tree.x = tx;
+            tree.y = static_cast<float>(scr.bottom());
+            tree.growth = 0.02f;
+            tree.life = randRange(58.0f, 90.0f);
+            tree.fadeAlpha = 1.0f;
+            tree.seed = static_cast<uint32_t>(rand01() * 1000.0f);
+            m_trees.push_back(tree);
+        };
+
+        const float th = randRange(92.0f, 126.0f);
+        const float tw = th * 0.58f;
+
+        if (dockCol) {
+            const QRectF &fp = dockCol->footprintGeom.isNull() ? dockCol->geom : dockCol->footprintGeom;
+            const float leftSpace = static_cast<float>(fp.left() - scr.left());
+            const float rightSpace = static_cast<float>(scr.right() - fp.right());
+
+            std::vector<bool> candidates;
+            if (!hasLeft && leftSpace >= 48.0f) candidates.push_back(true);
+            if (!hasRight && rightSpace >= 48.0f) candidates.push_back(false);
+            if (forced && candidates.empty()) {
+                if (leftSpace >= 48.0f) candidates.push_back(true);
+                if (rightSpace >= 48.0f) candidates.push_back(false);
+            }
+
+            if (!candidates.empty()) {
+                bool pickLeft = candidates[static_cast<size_t>(rand01() * candidates.size()) % candidates.size()];
+                float tx = 0.0f;
+                if (pickLeft) {
+                    float minX = static_cast<float>(scr.left()) + tw * 0.52f;
+                    float maxX = static_cast<float>(fp.left()) - tw * 0.52f;
+                    tx = randRange(minX, std::max(minX, maxX));
+                } else {
+                    float minX = static_cast<float>(fp.right()) + tw * 0.52f;
+                    float maxX = static_cast<float>(scr.right()) - tw * 0.52f;
+                    tx = randRange(minX, std::max(minX, maxX));
+                }
+                addTree(pickLeft, tx, th);
+            } else if (forced) {
+                bool pickLeft = !hasLeft || (hasRight && rand01() < 0.5f);
+                float tx = pickLeft
+                    ? (static_cast<float>(scr.left()) + tw * 0.56f)
+                    : (static_cast<float>(scr.right()) - tw * 0.56f);
+                addTree(pickLeft, tx, th);
+            }
+        } else if (forced) {
+            bool pickLeft = !hasLeft || (hasRight && rand01() < 0.5f);
+            float tx = pickLeft
+                ? randRange(static_cast<float>(scr.left()) + 56.0f, static_cast<float>(scr.left()) + std::max(56.0f, static_cast<float>(scr.width()) * 0.25f))
+                : randRange(static_cast<float>(scr.right()) - std::max(56.0f, static_cast<float>(scr.width()) * 0.25f), static_cast<float>(scr.right()) - 56.0f);
+            addTree(pickLeft, tx, th);
+        }
+    }
+}
+
+void SnowPhysics::updateSanta(float dt, const QRectF &virtualBounds)
+{
+    for (auto &sp : m_santa.sparkles) {
+        sp.x += sp.vx * dt;
+        sp.y += sp.vy * dt;
+        sp.life -= 1.25f * dt;
+    }
+    m_santa.sparkles.erase(std::remove_if(m_santa.sparkles.begin(), m_santa.sparkles.end(),
+                                          [](const SantaSparkle &s) { return s.life <= 0.0f; }),
+                           m_santa.sparkles.end());
+
+    const bool forced = m_forceSpawnSanta;
+    m_forceSpawnSanta = false;
+
+    if (forced || (!m_santa.active && (m_santaTimer -= dt) <= 0.0f)) {
+        m_santa.active = true;
+        m_santa.direction = (rand01() < 0.5f) ? 1.0f : -1.0f;
+        m_santa.baseY = static_cast<float>(virtualBounds.top())
+                      + static_cast<float>(virtualBounds.height()) * randRange(0.12f, 0.34f);
+        m_santa.y = m_santa.baseY;
+        m_santa.x = (m_santa.direction > 0.0f)
+            ? (static_cast<float>(virtualBounds.left()) - 120.0f)
+            : (static_cast<float>(virtualBounds.right()) + 120.0f);
+        m_santa.vx = m_santa.direction * randRange(150.0f, 200.0f);
+        m_santa.phase = 0.0f;
+        m_santaTimer = randRange(32.0f, 55.0f);
+        return;
+    }
+
+    if (m_santa.active) {
+        m_santa.phase += dt;
+        m_santa.x += m_santa.vx * dt;
+        m_santa.y = m_santa.baseY + std::sin(m_santa.phase * 1.6f) * 14.0f;
+
+        m_santa.sparkleTimer += dt;
+        if (m_santa.sparkleTimer >= 0.035f) {
+            m_santa.sparkleTimer = 0.0f;
+            SantaSparkle sp;
+            sp.x = m_santa.x - m_santa.direction * 92.0f + randRange(-5.0f, 5.0f);
+            sp.y = m_santa.y + randRange(6.0f, 18.0f);
+            sp.vx = -m_santa.direction * randRange(12.0f, 32.0f);
+            sp.vy = randRange(-12.0f, 18.0f);
+            sp.radius = randRange(1.8f, 3.6f);
+            sp.life = 1.0f;
+            sp.gold = (rand01() < 0.65f);
+            m_santa.sparkles.push_back(sp);
+        }
+
+        if ((m_santa.direction > 0.0f && m_santa.x > virtualBounds.right() + 160.0) ||
+            (m_santa.direction < 0.0f && m_santa.x < virtualBounds.left() - 160.0)) {
+            m_santa.active = false;
+            m_santaTimer = randRange(32.0f, 55.0f);
+        }
+    }
 }
 
 void SnowPhysics::spawnBulldozer()
@@ -1620,7 +2304,91 @@ void SnowPhysics::updateBulldozer(float dt,
     }
 
     switch (m_bulldozer.mode) {
+    case DozerMode::ClearingDeep: {
+        m_bulldozer.onDock = false;
+        if (m_deepSnow.maxHeight <= 45.0f || m_deepSnow.cols <= 0) {
+            m_bulldozer.mode = DozerMode::Falling;
+            m_bulldozer.vy = 0.0f;
+            m_bulldozer.hasTarget = false;
+            break;
+        }
+
+        const float cell = DeepSnowGrid::kCellSize;
+        const float bLeft = static_cast<float>(m_deepSnow.bounds.left());
+        const float bBottom = static_cast<float>(m_deepSnow.bounds.bottom());
+
+        // Scan for uncarved snow in the deep snow wall if we need a target
+        if (!m_bulldozer.manualControl) {
+            m_bulldozer.scanTimer -= dt;
+            if (!m_bulldozer.hasTarget || m_bulldozer.scanTimer <= 0.0f) {
+                m_bulldozer.scanTimer = 0.5f;
+                float bestScore = -1.0f;
+                float bestX = m_bulldozer.x;
+                float bestY = m_bulldozer.y;
+                for (int r = 2; r < m_deepSnow.rows - 1; r += 2) {
+                    const float rowY = bBottom - (r + 0.5f) * cell;
+                    for (int c = 2; c < m_deepSnow.cols - 2; c += 3) {
+                        if (m_deepSnow.colHeight[c] > (r + 1) * cell &&
+                            m_deepSnow.carved[r * m_deepSnow.cols + c] == 0) {
+                            // Prefer nearby horizontal runs at current or higher uncarved bands
+                            float cx = bLeft + (c + 0.5f) * cell;
+                            float dist = std::hypot(cx - m_bulldozer.x, (rowY - m_bulldozer.y) * 2.2f);
+                            float score = 500.0f - dist + r * 3.0f;
+                            if (score > bestScore) {
+                                bestScore = score;
+                                bestX = cx;
+                                bestY = rowY;
+                            }
+                        }
+                    }
+                }
+                if (bestScore > 0.0f) {
+                    m_bulldozer.targetX = std::clamp(bestX, floorLeft + 30.0f, floorRight - 30.0f);
+                    m_bulldozer.targetY = std::clamp(bestY, static_cast<float>(m_deepSnow.bounds.top()) + 34.0f, m_bulldozer.floorY);
+                    m_bulldozer.hasTarget = true;
+                }
+            }
+
+            const float dx = m_bulldozer.targetX - m_bulldozer.x;
+            const float dy = m_bulldozer.targetY - m_bulldozer.y;
+            const float dist = std::hypot(dx, dy);
+            if (dist <= 18.0f) {
+                m_bulldozer.hasTarget = false;
+            } else {
+                const float spd = 155.0f;
+                m_bulldozer.vx = (dx / dist) * spd;
+                m_bulldozer.vy = (dy / dist) * spd;
+                if (std::abs(dx) > 4.0f) {
+                    m_bulldozer.direction = (dx >= 0.0f) ? 1.0f : -1.0f;
+                }
+                m_bulldozer.x += m_bulldozer.vx * dt;
+                m_bulldozer.y += m_bulldozer.vy * dt;
+                const float targetPitch = std::clamp(m_bulldozer.vy * 0.004f * m_bulldozer.direction, -0.55f, 0.55f);
+                m_bulldozer.pitchAngle += (targetPitch - m_bulldozer.pitchAngle) * std::min(1.0f, 8.0f * dt);
+            }
+        } else {
+            m_bulldozer.x = std::clamp(m_bulldozer.x + m_bulldozer.vx * dt, floorLeft + 24.0f, floorRight - 24.0f);
+        }
+
+        // Carve a clean corridor through the deep snow wall around the bulldozer!
+        carveDeepSnow(m_bulldozer.x + m_bulldozer.direction * 6.0f,
+                      m_bulldozer.y - m_bulldozer.height * 0.55f,
+                      m_bulldozer.width * 0.78f,
+                      m_bulldozer.height * 0.85f);
+        m_bulldozer.snowWave = std::min(36.0f, m_bulldozer.snowWave + 18.0f * dt);
+        if (rand01() < 0.35f) {
+            spawnBurst(m_bulldozer.x + m_bulldozer.direction * (m_bulldozer.width * 0.52f),
+                       m_bulldozer.y - 10.0f, 1, 0.85f);
+        }
+        break;
+    }
+
     case DozerMode::OnDock: {
+        if (m_deepSnow.maxHeight > 85.0f && !m_bulldozer.manualControl) {
+            m_bulldozer.mode = DozerMode::ClearingDeep;
+            m_bulldozer.hasTarget = false;
+            break;
+        }
         if (!dockVisible) {
             m_bulldozer.mode = DozerMode::Falling;
             m_bulldozer.onDock = false;
@@ -1668,6 +2436,14 @@ void SnowPhysics::updateBulldozer(float dt,
 
             if (!m_bulldozer.hasTarget || m_bulldozer.scanTimer <= 0.0f) {
                 m_bulldozer.scanTimer = 0.35f;
+                // Check if any loose snowball sits on the dock
+                float dockBallX = -1.0f;
+                for (const auto &b : m_snowballs) {
+                    if (!b.grabbed && b.attachedWindow == dockSurf->window && b.grounded) {
+                        dockBallX = b.x;
+                        break;
+                    }
+                }
                 if (dockPileAvg >= 1.8f) {
                     if (std::abs(dockPileX - m_bulldozer.x) < 42.0f) {
                         // Push straight through pile toward the nearest edge without stopping
@@ -1676,6 +2452,9 @@ void SnowPhysics::updateBulldozer(float dt,
                     } else {
                         m_bulldozer.targetX = std::clamp(dockPileX, safeMin, safeMax);
                     }
+                    m_bulldozer.hasTarget = true;
+                } else if (dockBallX >= 0.0f) {
+                    m_bulldozer.targetX = std::clamp(dockBallX, safeMin, safeMax);
                     m_bulldozer.hasTarget = true;
                 } else if (!m_bulldozer.hasTarget) {
                     // Continuous patrol back and forth (never stops at any end!)
@@ -1854,6 +2633,12 @@ void SnowPhysics::updateBulldozer(float dt,
             findDeepestPile(dockSurf, dockPileX, dockPileAvg);
         }
 
+        if (m_deepSnow.maxHeight > 85.0f && !m_bulldozer.manualControl) {
+            m_bulldozer.mode = DozerMode::ClearingDeep;
+            m_bulldozer.hasTarget = false;
+            break;
+        }
+
         const bool underDockNow = dockVisible && (m_bulldozer.x >= m_bulldozer.minX && m_bulldozer.x <= m_bulldozer.maxX);
         if (dockVisible && !m_bulldozer.manualControl &&
             (underDockNow || (m_bulldozer.floorClearTimer <= 0.0f && (floorPileAvg < 2.5f || dockPileAvg > floorPileAvg)))) {
@@ -1877,6 +2662,17 @@ void SnowPhysics::updateBulldozer(float dt,
                 const float dxPile = floorPileX - m_bulldozer.x;
                 if (std::abs(dxPile) > 12.0f) {
                     m_bulldozer.direction = (dxPile >= 0.0f) ? 1.0f : -1.0f;
+                }
+            } else {
+                // Steer toward any loose floor snowball on the same floor side
+                for (const auto &b : m_snowballs) {
+                    if (!b.grabbed && !b.attachedWindow && b.grounded && b.x >= safeMin - 20.0f && b.x <= safeMax + 20.0f) {
+                        const float dxBall = b.x - m_bulldozer.x;
+                        if (std::abs(dxBall) > 8.0f) {
+                            m_bulldozer.direction = (dxBall >= 0.0f) ? 1.0f : -1.0f;
+                        }
+                        break;
+                    }
                 }
             }
             m_bulldozer.vx = m_bulldozer.direction * 145.0f;
@@ -1999,6 +2795,25 @@ void SnowPhysics::updateBulldozer(float dt,
         }
     }
 
+    // Clean up cursor-formed or loose snowballs in the bulldozer's path
+    for (int i = static_cast<int>(m_snowballs.size()) - 1; i >= 0; --i) {
+        const auto &b = m_snowballs[i];
+        if (b.grabbed) {
+            continue;
+        }
+        const bool hitBlade = std::abs(b.x - bladeX) <= b.radius + 14.0f || std::abs(b.x - m_bulldozer.x) <= m_bulldozer.width * 0.55f + b.radius;
+        if (hitBlade && std::abs((b.y + b.radius) - m_bulldozer.y) <= b.radius * 2.0f + 22.0f) {
+            m_bulldozer.snowWave = std::min(38.0f, m_bulldozer.snowWave + b.radius * 0.85f);
+            spawnBurst(b.x, b.y, std::clamp(static_cast<int>(b.radius * 1.4f), 10, 24), 1.15f);
+            m_snowballs.erase(m_snowballs.begin() + i);
+            if (m_grabbedBallIdx == i) {
+                m_grabbedBallIdx = -1;
+            } else if (m_grabbedBallIdx > i) {
+                --m_grabbedBallIdx;
+            }
+        }
+    }
+
     // Crumble any snowmen hit by the bulldozer!
     for (int i = static_cast<int>(m_snowmen.size()) - 1; i >= 0; --i) {
         const auto &sm = m_snowmen[i];
@@ -2059,8 +2874,12 @@ void SnowPhysics::step(float dt,
     updateDockMagnificationBounce(clampedDt);
     updateFlakes(clampedDt, virtualBounds, colliders, fullscreenActive);
     updateSurfaceRelaxation(clampedDt, colliders, fullscreenActive);
+    updateDeepSnow(clampedDt, virtualBounds, screens);
+    updateTrees(clampedDt, screens, colliders);
+    updateSanta(clampedDt, virtualBounds);
     updateSnowballs(clampedDt, virtualBounds, colliders);
-    updateSnowmen(clampedDt, virtualBounds);
+    updateSnowmen(clampedDt, virtualBounds, colliders);
+    updateDroppedCaps(clampedDt, virtualBounds, colliders);
     updateBulldozer(clampedDt, virtualBounds, screens, fullscreenActive);
 }
 

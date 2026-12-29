@@ -21,3 +21,7 @@ Double-click **`Install-OpenSnow.desktop`** inside `/home/windows/Desktop/opensn
 ```bash
 ./scripts/test-nested.sh
 ```
+
+## Asset Credits
+- `assets/santa-sleigh.png`: 8-frame animated Santa & reindeer sleigh sprite sheet from [dsideb/snowdrift-windows](https://github.com/dsideb/snowdrift-windows) (originally drawn for `snowdrift-gnome`, licensed under GNU GPL v3+).
+- `assets/christmas-tree.png`: 2D illustrated snow-capped Christmas tree sprite bundled with OpenSnow (GNU GPL v3+).

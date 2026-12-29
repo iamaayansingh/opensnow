@@ -338,6 +338,15 @@ void ControlWindow::setupUi()
     m_dockSidesCheck->setChecked(true);
     m_sculptCheck = new QCheckBox(QStringLiteral("Sculpt Mode (or hold Right Alt to grab & roll snow)"));
     m_sculptCheck->setChecked(false);
+    m_reduceWinSnowCheck = new QCheckBox(QStringLiteral("Reduce window snow (~10–20%, especially focused)"));
+    m_reduceWinSnowCheck->setChecked(false);
+    m_ignoreWinSnowCheck = new QCheckBox(QStringLiteral("Ignore window snow (hide snow in focused window)"));
+    m_ignoreWinSnowCheck->setChecked(false);
+    m_cancelBottomSnowCheck = new QCheckBox(QStringLiteral("Cancel bottom snow piling up"));
+    m_cancelBottomSnowCheck->setChecked(false);
+    m_cancelBottomSnowCheck->setStyleSheet(QStringLiteral("padding-left: 20px; color: #b8dcff;"));
+    m_cancelBottomSnowCheck->setVisible(false);
+
     connect(m_depth3DCheck, &QCheckBox::toggled, this, [this](bool on) {
         callEffectMethod(QStringLiteral("setDepth3D"), {on});
         saveSettings();
@@ -355,10 +364,29 @@ void ControlWindow::setupUi()
             hide();
         }
     });
+    connect(m_reduceWinSnowCheck, &QCheckBox::toggled, this, [this](bool on) {
+        callEffectMethod(QStringLiteral("setReduceWindowSnow"), {on});
+        saveSettings();
+    });
+    connect(m_ignoreWinSnowCheck, &QCheckBox::toggled, this, [this](bool on) {
+        callEffectMethod(QStringLiteral("setIgnoreFocusedWindow"), {on});
+        if (m_cancelBottomSnowCheck) {
+            m_cancelBottomSnowCheck->setVisible(on);
+            adjustSize();
+        }
+        saveSettings();
+    });
+    connect(m_cancelBottomSnowCheck, &QCheckBox::toggled, this, [this](bool on) {
+        callEffectMethod(QStringLiteral("setCancelBottomSnow"), {on});
+        saveSettings();
+    });
 
     optLayout->addWidget(m_depth3DCheck);
     optLayout->addWidget(m_dockSidesCheck);
     optLayout->addWidget(m_sculptCheck);
+    optLayout->addWidget(m_reduceWinSnowCheck);
+    optLayout->addWidget(m_ignoreWinSnowCheck);
+    optLayout->addWidget(m_cancelBottomSnowCheck);
     root->addWidget(optCard);
 
     // Bulldozer & Clear Actions
@@ -415,6 +443,29 @@ void ControlWindow::setupUi()
     actRow->addWidget(clearMenBtn);
     root->addLayout(actRow);
 
+    // Festive Spawn Actions
+    auto *festiveRow = new QHBoxLayout();
+    auto *treeBtn = new QPushButton(QStringLiteral("Grow Christmas Tree"));
+    treeBtn->setToolTip(QStringLiteral("Grow a festive Christmas tree beside the dock"));
+    auto *santaBtn = new QPushButton(QStringLiteral("Bring Santa Claus"));
+    santaBtn->setToolTip(QStringLiteral("Fly Santa Claus & reindeer sleigh across the sky"));
+
+    connect(treeBtn, &QPushButton::clicked, this, [this]() {
+        ensureEffectLoaded();
+        if (m_dockSidesCheck && !m_dockSidesCheck->isChecked()) {
+            m_dockSidesCheck->setChecked(true);
+        }
+        callEffectMethod(QStringLiteral("spawnChristmasTree"));
+    });
+    connect(santaBtn, &QPushButton::clicked, this, [this]() {
+        ensureEffectLoaded();
+        callEffectMethod(QStringLiteral("spawnSanta"));
+    });
+
+    festiveRow->addWidget(treeBtn, 1);
+    festiveRow->addWidget(santaBtn, 1);
+    root->addLayout(festiveRow);
+
     // Footer: Hide + Quit
     auto *footer = new QHBoxLayout();
     auto *hideBtn = new QPushButton(QStringLiteral("Hide to Top Bar"));
@@ -462,6 +513,21 @@ void ControlWindow::setupTray()
     m_traySculptAction->setCheckable(true);
     connect(m_traySculptAction, &QAction::toggled, this, [this](bool on) {
         m_sculptCheck->setChecked(on);
+    });
+
+    auto *treeAct = menu->addAction(QStringLiteral("Grow Christmas Tree"));
+    connect(treeAct, &QAction::triggered, this, [this]() {
+        ensureEffectLoaded();
+        if (m_dockSidesCheck && !m_dockSidesCheck->isChecked()) {
+            m_dockSidesCheck->setChecked(true);
+        }
+        callEffectMethod(QStringLiteral("spawnChristmasTree"));
+    });
+
+    auto *santaAct = menu->addAction(QStringLiteral("Bring Santa Claus"));
+    connect(santaAct, &QAction::triggered, this, [this]() {
+        ensureEffectLoaded();
+        callEffectMethod(QStringLiteral("spawnSanta"));
     });
 
     auto *clearAct = menu->addAction(QStringLiteral("Clear All Snow"));
@@ -526,7 +592,7 @@ void ControlWindow::checkEffectVersion()
         return;
     }
     QDBusReply<int> reply = snowIface.call(QStringLiteral("apiVersion"));
-    if (!reply.isValid() || reply.value() < 3) {
+    if (!reply.isValid() || reply.value() < 5) {
         m_cacheWarningLabel->setText(QStringLiteral(
             "KWin is still holding an older cached plugin in RAM from earlier in this session. "
             "Please log out and log back in once so the new OpenSnow engine loads."));
@@ -561,6 +627,9 @@ void ControlWindow::pushAllSettingsToEffect()
     callEffectMethod(QStringLiteral("setDepth3D"), {m_depth3DCheck->isChecked()});
     callEffectMethod(QStringLiteral("setCollectDockSides"), {m_dockSidesCheck->isChecked()});
     callEffectMethod(QStringLiteral("setSculptMode"), {m_sculptCheck->isChecked()});
+    callEffectMethod(QStringLiteral("setReduceWindowSnow"), {m_reduceWinSnowCheck->isChecked()});
+    callEffectMethod(QStringLiteral("setIgnoreFocusedWindow"), {m_ignoreWinSnowCheck->isChecked()});
+    callEffectMethod(QStringLiteral("setCancelBottomSnow"), {m_cancelBottomSnowCheck->isChecked()});
 }
 
 void ControlWindow::updateStatusLabel()
@@ -696,6 +765,11 @@ void ControlWindow::loadSavedSettings()
     m_wakeSlider->setValue(s.value(QStringLiteral("cursorWake"), 100).toInt());
     m_depth3DCheck->setChecked(s.value(QStringLiteral("depth3D"), true).toBool());
     m_dockSidesCheck->setChecked(s.value(QStringLiteral("collectDockSides"), true).toBool());
+    m_reduceWinSnowCheck->setChecked(s.value(QStringLiteral("reduceWindowSnow"), false).toBool());
+    const bool ignoreWin = s.value(QStringLiteral("ignoreFocusedWindow"), false).toBool();
+    m_ignoreWinSnowCheck->setChecked(ignoreWin);
+    m_cancelBottomSnowCheck->setChecked(s.value(QStringLiteral("cancelBottomSnow"), false).toBool());
+    m_cancelBottomSnowCheck->setVisible(ignoreWin);
 }
 
 void ControlWindow::saveSettings()
@@ -710,4 +784,7 @@ void ControlWindow::saveSettings()
     s.setValue(QStringLiteral("cursorWake"), m_wakeSlider->value());
     s.setValue(QStringLiteral("depth3D"), m_depth3DCheck->isChecked());
     s.setValue(QStringLiteral("collectDockSides"), m_dockSidesCheck->isChecked());
+    s.setValue(QStringLiteral("reduceWindowSnow"), m_reduceWinSnowCheck->isChecked());
+    s.setValue(QStringLiteral("ignoreFocusedWindow"), m_ignoreWinSnowCheck->isChecked());
+    s.setValue(QStringLiteral("cancelBottomSnow"), m_cancelBottomSnowCheck->isChecked());
 }

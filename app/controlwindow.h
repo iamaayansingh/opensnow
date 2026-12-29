@@ -74,6 +74,9 @@ private:
     QCheckBox *m_depth3DCheck = nullptr;
     QCheckBox *m_dockSidesCheck = nullptr;
     QCheckBox *m_sculptCheck = nullptr;
+    QCheckBox *m_reduceWinSnowCheck = nullptr;
+    QCheckBox *m_ignoreWinSnowCheck = nullptr;
+    QCheckBox *m_cancelBottomSnowCheck = nullptr;
 
     int m_flowDirection = 1;
     bool m_snowEnabled = true;

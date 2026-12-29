@@ -138,6 +138,10 @@ public:
             return false;
         }
         if (event->state == PointerButtonState::Pressed) {
+            if (m_physics.tryCutTreeAt(event->position)) {
+                effects->addRepaintFull();
+                return true;
+            }
             if (m_physics.tryGrabInteractiveItem(event->position)) {
                 effects->addRepaintFull();
                 return true;
@@ -293,6 +297,7 @@ void OpenSnowEffect::prePaintScreen(ScreenPrePaintData &data)
 
             m_frameColliders.clear();
             const auto windows = effects->stackingOrder();
+            EffectWindow *activeWin = effects->activeWindow();
             std::vector<QRectF> fullscreenRects;
             int stackIdx = 0;
             int maxNormalStack = 0;
@@ -334,6 +339,7 @@ void OpenSnowEffect::prePaintScreen(ScreenPrePaintData &data)
                 col.footprintGeom = footprint;
                 col.baseDrop = std::move(baseDrop);
                 col.isDock = w->isDock();
+                col.isActive = (w == activeWin && !col.isDock);
                 col.stackingOrder = stackIdx;
                 if (!col.isDock) {
                     maxNormalStack = stackIdx;
@@ -390,26 +396,42 @@ void OpenSnowEffect::paintScreen(const RenderTarget &renderTarget,
         m_paintedBackSnow = true;
     }
     if (!m_paintedMidSnow && m_physics.settings().depth3D) {
-        m_renderer.renderFlakesBand(viewport, m_physics.flakes(), OpenSnow::DepthBand::Midground);
+        m_renderer.renderFlakesBand(viewport, m_physics.flakes(), OpenSnow::DepthBand::Midground,
+                                    m_physics.settings(), m_frameColliders);
         m_paintedMidSnow = true;
     }
 
-    // Floor snow (dock sides when collectDockSides == true)
-    for (const auto &surf : m_physics.surfaces()) {
-        if (surf.isFloor) {
-            m_renderer.renderSurfaceSnow(viewport, surf);
+    // Christmas trees on dock sides & floor snow
+    m_renderer.renderChristmasTrees(viewport, m_physics.trees(), m_physics.time());
+
+    const bool cancelBottom = m_physics.settings().ignoreFocusedWindow && m_physics.settings().cancelBottomSnow;
+    if (!cancelBottom) {
+        for (const auto &surf : m_physics.surfaces()) {
+            if (surf.isFloor) {
+                m_renderer.renderSurfaceSnow(viewport, surf);
+            }
         }
     }
 
-    // Floor snowballs & snowmen
+    // Floor snowballs, snowmen, and dropped Santa caps
     m_renderer.renderSnowballs(viewport, m_physics.snowballs(), nullptr, true);
     m_renderer.renderSnowmen(viewport, m_physics.snowmen(), nullptr, true);
+    m_renderer.renderDroppedCaps(viewport, m_physics.droppedCaps(), nullptr, true);
 
-    // Bulldozer on top of dock/floor
+    // Deep full-screen snow drift wall (grows when Melt Speed == 0; bulldozer carves tunnels through it)
+    if (!cancelBottom) {
+        m_renderer.renderDeepSnow(viewport, m_physics.deepSnow(), m_physics.time());
+    }
+
+    // Bulldozer on top of dock/floor/deep snow
     m_renderer.renderBulldozer(viewport, m_physics.bulldozer());
 
+    // Santa Claus & sleigh flying across the sky
+    m_renderer.renderSanta(viewport, m_physics.santa());
+
     // Foreground flakes in front of all windows & dock
-    m_renderer.renderFlakesBand(viewport, m_physics.flakes(), OpenSnow::DepthBand::Foreground);
+    m_renderer.renderFlakesBand(viewport, m_physics.flakes(), OpenSnow::DepthBand::Foreground,
+                                m_physics.settings(), m_frameColliders);
 }
 
 void OpenSnowEffect::paintWindow(const RenderTarget &renderTarget,
@@ -435,9 +457,13 @@ void OpenSnowEffect::paintWindow(const RenderTarget &renderTarget,
     // 2. Check if this window is one of our snow-collecting surfaces
     int myStack = -1;
     bool isTracked = false;
+    bool isFocusedWin = false;
+    bool isDockWin = false;
     for (const auto &c : m_frameColliders) {
         if (c.window == w) {
             myStack = c.stackingOrder;
+            isFocusedWin = c.isActive;
+            isDockWin = c.isDock;
             isTracked = true;
             break;
         }
@@ -449,8 +475,16 @@ void OpenSnowEffect::paintWindow(const RenderTarget &renderTarget,
 
     // Draw Midground flakes halfway through the window stack for true 3D interleaving
     if (m_physics.settings().depth3D && !m_paintedMidSnow && myStack >= m_midSplitStackIdx) {
-        m_renderer.renderFlakesBand(viewport, m_physics.flakes(), OpenSnow::DepthBand::Midground);
+        m_renderer.renderFlakesBand(viewport, m_physics.flakes(), OpenSnow::DepthBand::Midground,
+                                    m_physics.settings(), m_frameColliders);
         m_paintedMidSnow = true;
+    }
+
+    if (m_physics.settings().ignoreFocusedWindow && isFocusedWin && !isDockWin) {
+        return;
+    }
+    if (m_physics.settings().ignoreFocusedWindow && m_physics.settings().cancelBottomSnow && isDockWin) {
+        return;
     }
 
     // Draw snow cap, snowballs, and snowmen attached to this window right after painting it,
@@ -464,6 +498,7 @@ void OpenSnowEffect::paintWindow(const RenderTarget &renderTarget,
     }
     m_renderer.renderSnowballs(viewport, m_physics.snowballs(), w, false, winOffset);
     m_renderer.renderSnowmen(viewport, m_physics.snowmen(), w, false, winOffset);
+    m_renderer.renderDroppedCaps(viewport, m_physics.droppedCaps(), w, false, winOffset);
 }
 
 void OpenSnowEffect::postPaintScreen()
@@ -617,6 +652,24 @@ void OpenSnowEffect::setSculptMode(bool sculpt)
     updateInputInterception();
 }
 
+void OpenSnowEffect::setReduceWindowSnow(bool reduce)
+{
+    m_physics.settingsMut().reduceWindowSnow = reduce;
+    effects->addRepaintFull();
+}
+
+void OpenSnowEffect::setIgnoreFocusedWindow(bool ignore)
+{
+    m_physics.settingsMut().ignoreFocusedWindow = ignore;
+    effects->addRepaintFull();
+}
+
+void OpenSnowEffect::setCancelBottomSnow(bool cancel)
+{
+    m_physics.settingsMut().cancelBottomSnow = cancel;
+    effects->addRepaintFull();
+}
+
 void OpenSnowEffect::spawnBulldozer()
 {
     if (!m_physics.settings().enabled) {
@@ -657,11 +710,32 @@ void OpenSnowEffect::clearSnowmen()
     effects->addRepaintFull();
 }
 
+void OpenSnowEffect::spawnChristmasTree()
+{
+    if (!m_physics.settings().enabled) {
+        setEnabled(true);
+    }
+    if (!m_physics.settings().collectDockSides) {
+        setCollectDockSides(true);
+    }
+    m_physics.spawnTreeNow();
+    effects->addRepaintFull();
+}
+
+void OpenSnowEffect::spawnSanta()
+{
+    if (!m_physics.settings().enabled) {
+        setEnabled(true);
+    }
+    m_physics.spawnSantaNow();
+    effects->addRepaintFull();
+}
+
 QVariantMap OpenSnowEffect::getSettings() const
 {
     const auto &s = m_physics.settings();
     return QVariantMap{
-        {QStringLiteral("apiVersion"), 3},
+        {QStringLiteral("apiVersion"), 5},
         {QStringLiteral("enabled"), s.enabled},
         {QStringLiteral("flowDirection"), s.flowDirection},
         {QStringLiteral("fallSpeed"), static_cast<double>(s.fallSpeed)},
@@ -674,6 +748,9 @@ QVariantMap OpenSnowEffect::getSettings() const
         {QStringLiteral("depth3D"), s.depth3D},
         {QStringLiteral("collectDockSides"), s.collectDockSides},
         {QStringLiteral("sculptMode"), s.sculptMode},
+        {QStringLiteral("reduceWindowSnow"), s.reduceWindowSnow},
+        {QStringLiteral("ignoreFocusedWindow"), s.ignoreFocusedWindow},
+        {QStringLiteral("cancelBottomSnow"), s.cancelBottomSnow},
     };
 }
 
