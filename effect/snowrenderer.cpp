@@ -830,19 +830,19 @@ void SnowRenderer::renderChristmasTrees(const KWin::RenderViewport &viewport,
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
+    auto smooth = [](float edge0, float edge1, float x) -> float {
+        float t = std::clamp((x - edge0) / std::max(0.0001f, edge1 - edge0), 0.0f, 1.0f);
+        return t * t * (3.0f - 2.0f * t);
+    };
+
     for (const auto &t : trees) {
         const float a = std::clamp(t.fadeAlpha, 0.0f, 1.0f);
-        if (t.growth <= 0.01f || a <= 0.01f) {
+        if (t.growth <= 0.005f || a <= 0.01f) {
             continue;
         }
         const float g = std::clamp(t.growth, 0.0f, 1.0f);
-        const float inv = 1.0f - g;
-        const float easeOut = 1.0f - inv * inv * inv;
-        const float springH = t.cut ? g : std::max(0.05f, 1.0f + 2.1f * inv * inv * inv + 1.1f * inv * inv);
-        const float openW = t.cut ? g : (0.38f + 0.62f * easeOut);
-
-        const float H = t.height * springH;
-        const float W = (m_treeTex ? (t.height * m_treeAspect) : t.width) * openW;
+        const float H = t.height;
+        const float W = m_treeTex ? (t.height * m_treeAspect) : t.width;
         const float totalAngle = t.cutAngle + t.swayAngle;
         const float bx = t.cut ? (t.x + std::sin(t.cutAngle) * 5.0f) : t.x;
         const float by = t.cut ? (t.y - 6.0f) : t.y;
@@ -864,13 +864,148 @@ void SnowRenderer::renderChristmasTrees(const KWin::RenderViewport &viewport,
                      QVector4D(0.86f * a, 0.72f * a, 0.50f * a, a));
         }
 
-        if (m_treeTex) {
-            // High-quality frosted snowy Christmas tree sprite (alpha-premultiplied tint for fade)
-            const QVector4D tint(a, a, a, a);
-            drawTexturedSprite(viewport, m_treeTex.get(), bx, by, W, H, totalAngle, (t.seed % 2 == 1), true, tint);
+        const float spriteFade = m_treeTex ? smooth(0.72f, 0.96f, g) : 0.0f;
+        const float stageFade = m_treeTex ? (1.0f - smooth(0.84f, 0.97f, g)) : 1.0f;
+        const float stageA = a * stageFade;
 
-            // Twinkling warm starlight & fairy-light aura once branches unfurl
-            if (g > 0.45f) {
+        // Multi-stage botanical growth:
+        // 1) Central wooden stem grows upward (0.00..0.34)
+        // 2) Branch stems sprout left & right tier-by-tier bottom-up (0.12..0.62)
+        // 3) Pine leaves unfurl along each stem inside-out (0.21..0.82)
+        if (stageA > 0.01f) {
+            const float stemGrow = smooth(0.00f, 0.34f, g);
+            const float stemTopH = H * 0.86f * stemGrow;
+            const float baseHalfW = std::max(2.6f, W * 0.080f) * smooth(0.00f, 0.22f, g);
+            const float topHalfW = std::max(0.8f, baseHalfW * 0.16f);
+
+            // Tapered central wooden stem
+            std::vector<QPointF> mainStem = {
+                pt(-baseHalfW, 0.0f), pt(baseHalfW, 0.0f), pt(topHalfW, -stemTopH),
+                pt(-baseHalfW, 0.0f), pt(topHalfW, -stemTopH), pt(-topHalfW, -stemTopH),
+            };
+            drawColoredTriangles(viewport, mainStem,
+                                 QVector4D(0.49f * stageA, 0.27f * stageA, 0.06f * stageA, stageA));
+
+            // Subtle bark highlight along stem center
+            std::vector<QPointF> stemCore = {
+                pt(-baseHalfW * 0.35f, 0.0f), pt(baseHalfW * 0.35f, 0.0f), pt(topHalfW * 0.4f, -stemTopH * 0.92f),
+                pt(-baseHalfW * 0.35f, 0.0f), pt(topHalfW * 0.4f, -stemTopH * 0.92f), pt(-topHalfW * 0.4f, -stemTopH * 0.92f),
+            };
+            drawColoredTriangles(viewport, stemCore,
+                                 QVector4D(0.66f * stageA, 0.39f * stageA, 0.12f * stageA, stageA));
+
+            struct BranchSpec {
+                float yFrac;
+                float spanFrac;
+                float dropFrac;
+                float stemStart;
+            };
+            static constexpr BranchSpec kBranches[5] = {
+                {0.21f, 0.44f, 0.07f, 0.12f},
+                {0.35f, 0.37f, 0.06f, 0.20f},
+                {0.49f, 0.30f, 0.05f, 0.28f},
+                {0.63f, 0.22f, 0.04f, 0.36f},
+                {0.76f, 0.14f, 0.03f, 0.44f},
+            };
+
+            std::vector<QPointF> twigStems;
+            std::vector<QPointF> leafDark;
+            std::vector<QPointF> leafLight;
+
+            for (int k = 0; k < 5; ++k) {
+                const auto &br = kBranches[k];
+                const float branchT = smooth(br.stemStart, br.stemStart + 0.20f, g);
+                if (branchT <= 0.01f) {
+                    continue;
+                }
+                const float rootY = -H * br.yFrac;
+                const float span = W * br.spanFrac * branchT;
+                const float drop = H * br.dropFrac * branchT;
+                const float twigHalf = std::max(1.1f, (2.5f - k * 0.28f) * branchT);
+
+                for (int side : {-1, 1}) {
+                    const float sx = static_cast<float>(side);
+                    const QPointF p0 = pt(0.0f, rootY - twigHalf);
+                    const QPointF p1 = pt(0.0f, rootY + twigHalf);
+                    const QPointF tip = pt(sx * span, rootY + drop);
+                    twigStems.push_back(p0);
+                    twigStems.push_back(p1);
+                    twigStems.push_back(tip);
+
+                    // Slowly bloom pine leaves along this stem from trunk outward to tip
+                    const float leafTierT = smooth(br.stemStart + 0.09f, br.stemStart + 0.36f, g);
+                    if (leafTierT > 0.01f) {
+                        for (int seg = 0; seg < 3; ++seg) {
+                            const float segStart = seg * 0.24f;
+                            const float segT = std::clamp((leafTierT - segStart) / 0.52f, 0.0f, 1.0f);
+                            if (segT <= 0.02f) {
+                                continue;
+                            }
+                            const float along = (0.28f + seg * 0.34f);
+                            const float cxL = sx * span * along;
+                            const float cyL = rootY + drop * along;
+                            const float frondW = W * (0.14f - k * 0.015f) * segT;
+                            const float frondH = H * (0.11f - k * 0.012f) * segT;
+
+                            // Outer scalloped dark green leaf frond
+                            leafDark.push_back(pt(cxL - sx * frondW * 0.55f, cyL - frondH * 0.45f));
+                            leafDark.push_back(pt(cxL + sx * frondW * 0.75f, cyL + frondH * 0.35f));
+                            leafDark.push_back(pt(cxL - sx * frondW * 0.25f, cyL + frondH * 0.72f));
+
+                            leafDark.push_back(pt(cxL, cyL - frondH * 0.30f));
+                            leafDark.push_back(pt(cxL + sx * frondW * 0.95f, cyL + frondH * 0.15f));
+                            leafDark.push_back(pt(cxL + sx * frondW * 0.25f, cyL + frondH * 0.80f));
+
+                            // Sunlit mid-green inner leaf needles
+                            leafLight.push_back(pt(cxL - sx * frondW * 0.25f, cyL - frondH * 0.35f));
+                            leafLight.push_back(pt(cxL + sx * frondW * 0.70f, cyL + frondH * 0.10f));
+                            leafLight.push_back(pt(cxL + sx * frondW * 0.05f, cyL + frondH * 0.52f));
+                        }
+                    }
+                }
+            }
+
+            // Crown leaf sprout near top of central stem
+            const float crownT = smooth(0.54f, 0.78f, g);
+            if (crownT > 0.02f) {
+                const float cH = H * 0.16f * crownT;
+                const float cW = W * 0.13f * crownT;
+                const float topY = -H * 0.86f;
+                leafDark.push_back(pt(-cW, topY + cH * 0.75f));
+                leafDark.push_back(pt(cW, topY + cH * 0.75f));
+                leafDark.push_back(pt(0.0f, topY - cH * 0.15f));
+
+                leafLight.push_back(pt(-cW * 0.58f, topY + cH * 0.58f));
+                leafLight.push_back(pt(cW * 0.58f, topY + cH * 0.58f));
+                leafLight.push_back(pt(0.0f, topY - cH * 0.08f));
+            }
+
+            if (!twigStems.empty()) {
+                drawColoredTriangles(viewport, twigStems,
+                                     QVector4D(0.45f * stageA, 0.25f * stageA, 0.06f * stageA, stageA));
+            }
+            if (!leafDark.empty()) {
+                drawColoredTriangles(viewport, leafDark,
+                                     QVector4D(0.22f * stageA, 0.44f * stageA, 0.20f * stageA, stageA));
+            }
+            if (!leafLight.empty()) {
+                drawColoredTriangles(viewport, leafLight,
+                                     QVector4D(0.33f * stageA, 0.56f * stageA, 0.28f * stageA, stageA));
+            }
+        }
+
+        if (m_treeTex) {
+            if (spriteFade > 0.01f) {
+                // Smoothly reveal the full 2D illustrated Christmas tree over grown stems & leaves
+                const float spScale = 0.94f + 0.06f * smooth(0.72f, 1.0f, g);
+                const float sa = a * spriteFade;
+                const QVector4D tint(sa, sa, sa, sa);
+                drawTexturedSprite(viewport, m_treeTex.get(), bx, by,
+                                   W * spScale, H * spScale, totalAngle, (t.seed % 2 == 1), true, tint);
+            }
+
+            // Twinkling warm starlight & fairy-light aura once decorations bloom
+            if (g > 0.78f) {
                 static const QPointF lightLocal[6] = {
                     {0.0f, -0.94f}, {-0.08f, -0.66f}, {0.14f, -0.52f},
                     {-0.22f, -0.35f}, {0.06f, -0.38f}, {0.26f, -0.25f},
@@ -880,7 +1015,7 @@ void SnowRenderer::renderChristmasTrees(const KWin::RenderViewport &viewport,
                     {0.48f, 0.86f, 1.0f, 1.0f},
                     {1.0f, 0.42f, 0.48f, 1.0f},
                 };
-                const float lVis = std::min(1.0f, (g - 0.45f) * 2.2f) * a;
+                const float lVis = smooth(0.78f, 0.98f, g) * a;
                 for (int li = 0; li < 6; ++li) {
                     const float pulse = 0.55f + 0.45f * std::sin(time * 4.2f + static_cast<float>(t.seed + li * 17));
                     const QPointF lp = pt(static_cast<float>(lightLocal[li].x()) * W,

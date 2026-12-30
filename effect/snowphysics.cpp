@@ -1931,10 +1931,10 @@ void SnowPhysics::updateTrees(float dt, const std::vector<QRectF> &screens, cons
 
         if (t.life > 4.0f) {
             const float prevG = t.growth;
-            t.growth = std::min(1.0f, t.growth + dt * 0.46f);
-            if (prevG < 0.94f && rand01() < dt * 7.5f) {
+            t.growth = std::min(1.0f, t.growth + dt * 0.13f);
+            if (prevG < 0.96f && rand01() < dt * 4.5f) {
                 spawnBurst(t.x + randRange(-t.width * 0.25f, t.width * 0.25f),
-                           t.y - t.height * t.growth * 0.80f, 2, 0.45f);
+                           t.y - t.height * t.growth * 0.72f, 1, 0.35f);
             }
             t.fadeAlpha = 1.0f;
         } else {
@@ -1994,8 +1994,8 @@ void SnowPhysics::updateTrees(float dt, const std::vector<QRectF> &screens, cons
             tree.width = th * 0.58f;
             tree.x = tx;
             tree.y = static_cast<float>(scr.bottom());
-            tree.growth = 0.02f;
-            tree.life = randRange(58.0f, 90.0f);
+            tree.growth = 0.01f;
+            tree.life = randRange(70.0f, 100.0f);
             tree.fadeAlpha = 1.0f;
             tree.seed = static_cast<uint32_t>(rand01() * 1000.0f);
             m_trees.push_back(tree);
